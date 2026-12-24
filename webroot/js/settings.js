@@ -1,4 +1,5 @@
-import { execReadOnly, toast, shellQuote } from './kernelsu.js';
+import { installPolicyRequest } from './policy-request.js';
+import { dispatchConfig as exec, execReadOnly, toast, shellQuote } from './kernelsu.js';
 import { haptic } from './motion.js';
 import I18N from './i18n.js';
 import router_state from './router.js';
@@ -6,8 +7,10 @@ import { fetchIsConfigFile, getDefaultQdisc, getQdiscCapabilities } from './comm
 import { ALL_ALGOS, ALL_QDISCS, getAlgorithmDescription, getQdiscDescription } from './capabilities.js';
 import { setDynamicColorEnabled, setThemeMode } from './theme.js';
 import { createDraft, isWriteBlocked, writeStatus } from './state.js';
-import { WRITE_DISABLED_NOTICE, SAVE_NOTICE, UNKNOWN_NOTICE, disableDeviceControl, ordinaryExpected, saveOrdinaryConfig, confirmOrdinaryConfig } from './settings-safety.js';
-const settingsDraft = createDraft({ wlanAlgo: 'cubic', rmnetAlgo: 'cubic', killConnections: false, initcwndInitrwnd: false });
+import { WRITE_DISABLED_NOTICE, SAVE_NOTICE, UNKNOWN_NOTICE, disableDeviceControl, ordinaryExpected, readConfiguredQdisc, saveOrdinaryConfig, confirmOrdinaryConfig } from './settings-safety.js';
+import { policyDiff, formatPolicyDiff } from './policy-preview.js';
+import { ADVANCED_POLICY, createAdvancedPolicy } from './advanced-policy.js';
+const settingsDraft = createDraft({ wlanAlgo: 'cubic', rmnetAlgo: 'cubic', killConnections: false, initcwndInitrwnd: false, qdisc: null });
 
 let advancedInitialized = false;
 
@@ -219,26 +222,27 @@ export async function initSettings() {
         rmnetAlgo: await checkAndGetPrefixValueExists('rmnet_data') || 'cubic',
         killConnections: router_state.settingsPageParams.killConnections === true,
         initcwndInitrwnd: router_state.settingsPageParams.initcwndInitrwnd === true,
+        qdisc: await readConfiguredQdisc(router_state.moduleInformation.moduleDir),
     }, loadVersion);
     const initial = settingsDraft.snapshot().value;
     killConnections.checked = initial.killConnections;
     initcwndInitrwnd.checked = initial.initcwndInitrwnd;
-    killConnections.addEventListener('change', () => settingsDraft.edit({ killConnections: killConnections.checked }));
-    initcwndInitrwnd.addEventListener('change', () => settingsDraft.edit({ initcwndInitrwnd: initcwndInitrwnd.checked }));
-    buildAlgoChips('wifi-algo-chips', initial.wlanAlgo, algo => settingsDraft.edit({ wlanAlgo: algo }));
-    buildAlgoChips('cell-algo-chips', initial.rmnetAlgo, algo => settingsDraft.edit({ rmnetAlgo: algo }));
-    disableDeviceControl(forceApplyBtn);
+    killConnections.addEventListener('change', () => { settingsDraft.edit({ killConnections: killConnections.checked }); refreshSaveState(); });
+    initcwndInitrwnd.addEventListener('change', () => { settingsDraft.edit({ initcwndInitrwnd: initcwndInitrwnd.checked }); refreshSaveState(); });
+    buildAlgoChips('wifi-algo-chips', initial.wlanAlgo, algo => { settingsDraft.edit({ wlanAlgo: algo }); refreshSaveState(); });
+    buildAlgoChips('cell-algo-chips', initial.rmnetAlgo, algo => { settingsDraft.edit({ rmnetAlgo: algo }); refreshSaveState(); });
+    installPolicyRequest(forceApplyBtn);
     const safetyNote = document.createElement('p');
-    safetyNote.textContent = WRITE_DISABLED_NOTICE + ' ' + SAVE_NOTICE;
+    safetyNote.dataset.i18n = 'policy_scope'; safetyNote.textContent = I18N.t('policy_scope');
     applyBtn.after(safetyNote);
     const confirmBtn = document.createElement('button');
     confirmBtn.type = 'button';
-    confirmBtn.textContent = '只读确认未决保存 / Confirm pending save (read-only)';
+    confirmBtn.dataset.i18n = 'policy_recheck'; confirmBtn.textContent = I18N.t('policy_recheck');
     applyBtn.after(confirmBtn);
     function refreshSaveState() {
-        applyBtn.disabled = isWriteBlocked();
+        applyBtn.disabled = isWriteBlocked() || !settingsDraft.dirty;
         applyBtn.textContent = I18N.t('settings_apply_btn');
-        confirmBtn.disabled = writeStatus('settings') !== 'unknown';
+        confirmBtn.hidden = confirmBtn.disabled = writeStatus('settings') !== 'unknown';
     }
     confirmBtn.addEventListener('click', async () => {
         confirmBtn.disabled = true;
@@ -250,9 +254,13 @@ export async function initSettings() {
 	async function applySettings() {
         if (isWriteBlocked()) { toast(UNKNOWN_NOTICE); return false; }
         const snapshot = settingsDraft.snapshot();
-        const expected = ordinaryExpected(router_state.moduleInformation.moduleDir, snapshot.value);
+        const expected = ordinaryExpected(router_state.moduleInformation.moduleDir, snapshot.value, settingsDraft.observed);
+        const before = settingsDraft.observed ?? snapshot.value;
+        const diff = formatPolicyDiff(policyDiff(before, snapshot.value));
+        if (!diff) { toast(I18N.t('policy_no_changes')); return false; }
+        if (!window.confirm(`${I18N.t('policy_preview_title')}\n\n${diff}\n\n${I18N.t('policy_preview_confirm')}`)) return false;
         applyBtn.disabled = true;
-        const ok = await saveOrdinaryConfig(expected, router_state.available_algorithms);
+        const ok = await saveOrdinaryConfig(expected, router_state.available_algorithms, router_state.qdiscCapabilities);
         if (ok) {
             settingsDraft.saved(snapshot.value, snapshot.version);
             if (!settingsDraft.dirty) Object.assign(router_state.settingsPageParams, snapshot.value);
@@ -264,7 +272,7 @@ export async function initSettings() {
     applyBtn.addEventListener('click', applySettings);
 
 	// Qdisc selector
-	const currentQdisc = await getDefaultQdisc();
+	const currentQdisc = settingsDraft.snapshot().value.qdisc;
 	const qdiscCapabilities = await getQdiscCapabilities();
 	router_state.qdiscCapabilities = qdiscCapabilities;
 	const qdiscContainer = document.getElementById('qdisc-chips');
@@ -298,7 +306,15 @@ export async function initSettings() {
 				chip.appendChild(mark);
 			}
 			if (q === currentQdisc) chip.classList.add('selected');
-			disableDeviceControl(chip);
+			chip.disabled = state !== 'supported';
+            chip.addEventListener('click', () => {
+                if (state !== 'supported') return;
+                settingsDraft.edit({ qdisc: q });
+                qdiscContainer.querySelectorAll('[data-qdisc]').forEach(item => item.classList.toggle('selected', item.dataset.qdisc === q));
+                const description = document.getElementById('qdisc-description');
+                if (description) description.textContent = getQdiscDescription(q, I18N.currentLang);
+                refreshSaveState();
+            });
 			qdiscContainer.appendChild(chip);
 		});
 		const description = document.getElementById('qdisc-description');
@@ -428,28 +444,22 @@ function disableAdvanced() {
 	}
 }
 
+let advancedPolicy;
 async function initAdvancedKnobs() {
 	if (advancedInitialized) return;
 	advancedInitialized = true;
 	try {
-		const entries = ADVANCED_SYSCTLS.map(item => shellQuote(`${item.key}|${item.path}`)).join(' ');
-		const { stdout } = await execReadOnly(`# advanced-sysctl-probe
-for entry in ${entries}; do
-	key=\${entry%%|*}; path=\${entry#*|}
-	if [ -r "$path" ]; then printf '%s=' "$key"; cat "$path" 2>/dev/null || printf '__UNAVAILABLE__\\n'
-	else printf '%s=__UNSUPPORTED__\\n' "$key"
-	fi
-done`);
-		const values = parseKeyValueOutput(stdout);
+		advancedPolicy ||= createAdvancedPolicy({ execReadOnly, execWrite: command => exec(command), moduleDir: router_state.moduleInformation.moduleDir, confirmDiff: diff => Promise.resolve(window.confirm(diff.map(x => `${x.key}: ${x.before} → ${x.after}`).join('\n') + '\n\n' + I18N.t('advanced_save_confirm'))) });
+		const observed = await advancedPolicy.probe();
+		const values = new Map(ADVANCED_SYSCTLS.map(item => [item.key, observed.get(item.key) || '__UNSUPPORTED__']));
 		renderAdvancedControls(values);
 		bindAdvancedApply();
 	} catch (error) {
+		advancedInitialized = false;
 		console.error('Failed to probe advanced sysctls:', error);
 		const container = document.getElementById('advanced-sysctl-groups');
 		if (container) container.innerHTML = `<div class="settings-card"><span class="stat-dim">${I18N.t('home_status_unknown')}</span></div>`;
-	} finally {
-		initBasebandBackup();
-	}
+	} finally { initBasebandBackup(); }
 }
 
 const ADVANCED_SYSCTLS = [
@@ -545,7 +555,7 @@ function createAdvancedControl(item, rawValue) {
 	const input = document.createElement('input');
 	input.id = `adv-${item.key}`;
 	input.dataset.sysctlKey = item.key;
-	disableDeviceControl(input);
+	if (!supported) input.disabled = true;
 	if (item.boolean) {
 		input.type = 'checkbox';
 		input.checked = rawValue === '1';
@@ -570,23 +580,56 @@ function createAdvancedControl(item, rawValue) {
 }
 
 function bindAdvancedApply() {
-	disableDeviceControl(document.getElementById('apply-advanced-btn'));
-	document.getElementById('apply-advanced-btn')?.addEventListener('click', applyAdvancedSettings);
+	const btn = document.getElementById('apply-advanced-btn');
+	if (!btn) return;
+	if (writeStatus('advanced-policy-config') === 'unknown') { btn.dataset.i18n = 'policy_recheck'; btn.textContent = I18N.t('policy_recheck'); }
+	btn.addEventListener('click', applyAdvancedSettings);
 }
 
-async function applyAdvancedSettings() { toast(WRITE_DISABLED_NOTICE); return false; }
+async function applyAdvancedSettings() {
+	const btn = document.getElementById('apply-advanced-btn');
+	if (!advancedPolicy || btn.disabled) return;
+	btn.disabled = true;
+	const name = 'advanced-policy-config';
+	try {
+		if (writeStatus(name) === 'unknown') {
+			toast(I18N.t(await advancedPolicy.confirm() ? 'advanced_saved_readback' : 'advanced_unknown_readonly'));
+			return;
+		}
+		if (isWriteBlocked()) return toast(I18N.t('policy_request_pending'));
+		const edits = {};
+		for (const input of document.querySelectorAll('[data-sysctl-key]')) {
+			if (input.disabled) continue;
+			const value = input.type === 'checkbox' ? (input.checked ? '1' : '0') : input.value;
+			if (value === input.dataset.initialValue) continue;
+			if (!/^\d+$/.test(value)) { input.focus(); return toast(I18N.t('toast_error')); }
+			edits[input.dataset.sysctlKey] = value;
+		}
+		if (!Object.keys(edits).length) return toast(I18N.t('policy_no_changes'));
+		if (await advancedPolicy.save(edits)) {
+			for (const [key,value] of Object.entries(edits)) document.getElementById(`adv-${key}`).dataset.initialValue = value;
+			toast(I18N.t('advanced_saved_readback'));
+		} else if (writeStatus(name) === 'unknown') toast(I18N.t('advanced_unknown_readonly'));
+	} catch { toast(I18N.t('toast_error')); }
+	finally {
+		btn.disabled = false;
+		btn.dataset.i18n = writeStatus(name) === 'unknown' ? 'policy_recheck' : 'settings_apply_advanced';
+		btn.textContent = I18N.t(btn.dataset.i18n);
+	}
+}
 
 async function initDebugToggle() {
 	const toggle = document.getElementById('debug-toggle');
 	if (!toggle) return;
 
-	const dir = router_state.moduleInformation.moduleDir;
-	const enabled = await fetchIsConfigFile('debug_mode');
-	localStorage.setItem('tcp_debug_enabled', enabled ? 'true' : 'false');
+	let enabled = false;
+	try { enabled = localStorage.getItem('tcp_debug_enabled') === 'true'; } catch {}
 	toggle.checked = enabled;
 	setDebugMode(enabled);
-
-	disableDeviceControl(toggle);
+	toggle.addEventListener('change', () => {
+		setDebugMode(toggle.checked);
+		try { localStorage.setItem('tcp_debug_enabled', String(toggle.checked)); } catch {}
+	});
 }
 
 function setDebugMode(on) {
@@ -753,12 +796,11 @@ function initPresets() {
 		const qdiscSupported = router_state.qdiscCapabilities
 			.some(item => item.name === preset.qdisc && item.state === 'supported');
 		const compatible = router_state.available_algorithms.includes(preset.wlanAlgo)
-			&& router_state.available_algorithms.includes(preset.cellAlgo)
-			&& qdiscSupported;
+			&& router_state.available_algorithms.includes(preset.cellAlgo);
 		const chip = document.createElement('button');
 		chip.className = 'preset-chip';
 		chip.dataset.name = preset.name;
-		chip.title = `${preset.desc || preset.name}${compatible ? '' : ` · ${I18N.t('capability_unsupported')}`}`;
+		chip.title = `${preset.desc || preset.name}${!compatible ? ` · ${I18N.t('capability_unsupported')}` : !qdiscSupported ? ` · ${I18N.t('policy_preset_partial')}` : ''}`;
 		const dot = document.createElement('span');
 		dot.className = 'preset-dot';
 		dot.style.background = isBuiltin ? 'var(--md-sys-color-primary)' : 'var(--md-sys-color-tertiary)';
@@ -778,7 +820,6 @@ function initPresets() {
 			mark.setAttribute('aria-hidden', 'true');
 			chip.appendChild(mark);
 		}
-		disableDeviceControl(chip);
 		container.appendChild(chip);
 	});
 
@@ -895,4 +936,33 @@ async function buildCurrentPreset() {
 	};
 }
 
-async function applyPreset() { toast(WRITE_DISABLED_NOTICE); return false; }
+async function applyPreset(preset) {
+    const supportedQdisc = router_state.qdiscCapabilities.some(item => item.name === preset.qdisc && item.state === 'supported');
+    const supportedAlgorithms = router_state.available_algorithms;
+    const supported = supportedAlgorithms.includes(preset.wlanAlgo) && supportedAlgorithms.includes(preset.cellAlgo);
+    if (!supported) { toast(I18N.t('capability_unsupported')); return false; }
+    settingsDraft.edit({ wlanAlgo: preset.wlanAlgo, rmnetAlgo: preset.cellAlgo,
+        killConnections: preset.killConnections, initcwndInitrwnd: preset.initcwndInitrwnd, ...(supportedQdisc ? { qdisc: preset.qdisc } : {}) });
+    const updateChips = (selector, value) => {
+        document.querySelectorAll(selector).forEach(chip => {
+            const active = chip.dataset.algo === value;
+            chip.classList.toggle('selected', active);
+
+        });
+    };
+    updateChips('#wifi-algo-chips [data-algo]', preset.wlanAlgo);
+    updateChips('#cell-algo-chips [data-algo]', preset.cellAlgo);
+    if (supportedQdisc) {
+        document.querySelectorAll('#qdisc-chips [data-qdisc]').forEach(chip => chip.classList.toggle('selected', chip.dataset.qdisc === preset.qdisc));
+        const description = document.getElementById('qdisc-description');
+        if (description) description.textContent = getQdiscDescription(preset.qdisc, I18N.currentLang);
+    }
+    const kill = document.getElementById('kill-connections');
+    const init = document.getElementById('initcwnd-initrwnd');
+    if (kill) kill.checked = preset.killConnections;
+    if (init) init.checked = preset.initcwndInitrwnd;
+    const apply = document.getElementById('apply-btn');
+    if (apply) apply.disabled = isWriteBlocked() || !settingsDraft.dirty;
+    toast(I18N.t(supportedQdisc ? 'policy_preset_draft' : 'policy_preset_partial', { name: preset.name }));
+    return true;
+}

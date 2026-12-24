@@ -314,6 +314,12 @@ export function exec(command, options = {}) {
 }
 
 export function spawnReadOnly(command, args = [], options = {}, timeoutMs = 15000) {
+ return spawnStream(command,args,options,timeoutMs);
+}
+export function dispatchConfig(command) {
+ return spawnStream('sh',['-c',shellQuote(command)],{},15000);
+}
+function spawnStream(command, args, options, timeoutMs) {
 	if (typeof bridge.spawn !== 'function') return Promise.reject(Object.assign(new Error('spawn bridge unavailable'), { errno: 'ENOSYS' }));
 	return new Promise((resolve, reject) => {
 		const name = `tcp_spawn_${Date.now()}_${callbackCounter++}`;

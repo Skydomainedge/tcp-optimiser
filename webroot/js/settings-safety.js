@@ -1,4 +1,4 @@
-import { exec, execReadOnly, shellQuote } from './kernelsu.js';
+import { dispatchConfig as exec, execReadOnly, shellQuote } from './kernelsu.js';
 import { runVerifiedWrite, confirmWrite } from './state.js';
 
 export const WRITE_DISABLED_NOTICE = '本版安全模式：此设备写操作已禁用，仅供查看。 / Safety mode: this device-write operation is disabled; read-only in this release.';
@@ -10,13 +10,25 @@ export function disableDeviceControl(element) {
   element.title = WRITE_DISABLED_NOTICE;
   element.setAttribute('aria-description', WRITE_DISABLED_NOTICE);
 }
-export function ordinaryExpected(dir, draft) {
-  return { dir, wlanAlgo: draft.wlanAlgo, rmnetAlgo: draft.rmnetAlgo,
+export function ordinaryExpected(dir, draft, observed = {}) {
+  const expected = { dir, wlanAlgo: draft.wlanAlgo, rmnetAlgo: draft.rmnetAlgo,
     killConnections: draft.killConnections, initcwndInitrwnd: draft.initcwndInitrwnd };
+  // Omit untouched qdisc: an ordinary save must not create or replace an override.
+  if (draft.qdisc != null && draft.qdisc !== observed.qdisc) expected.qdisc = draft.qdisc;
+  return expected;
+}
+export async function readConfiguredQdisc(dir) {
+  validateExpected({ dir, wlanAlgo: 'cubic', rmnetAlgo: 'cubic', killConnections: false, initcwndInitrwnd: false });
+  const file = shellQuote(`${dir}/qdisc`);
+  const { stdout } = await execReadOnly(`if [ -e ${file} ] || [ -L ${file} ]; then [ -f ${file} ] && [ ! -L ${file} ] && cat ${file} || exit 1; fi`);
+  const value = stdout.trim();
+  if (value && !/^[a-z0-9_]+$/.test(value)) throw new Error('Invalid qdisc configuration');
+  return value || null;
 }
 function validateExpected(expected) {
   if (!expected || expected.dir !== '/data/adb/modules/tcp_optimiser'
     || !/^[a-z0-9_]+$/.test(expected.wlanAlgo || '') || !/^[a-z0-9_]+$/.test(expected.rmnetAlgo || '')
+    || (Object.hasOwn(expected, 'qdisc') && !/^[a-z0-9_]+$/.test(expected.qdisc || ''))
     || typeof expected.killConnections !== 'boolean' || typeof expected.initcwndInitrwnd !== 'boolean') throw new Error('Invalid settings snapshot');
 }
 export function configReadCommand(expected) {
@@ -29,14 +41,16 @@ for prefix in wlan rmnet_data; do
   if [ -e "$f" ] || [ -L "$f" ]; then [ -f "$f" ] && [ ! -L "$f" ] || exit 1; printf '%s\\n' "\${f##*/}"; fi
  done
 done
-for flag in kill_connections initcwnd_initrwnd pacing_ca pacing_ss; do
+for flag in kill_connections initcwnd_initrwnd; do
  if [ -e ${dir}/"$flag" ] || [ -L ${dir}/"$flag" ]; then [ -f ${dir}/"$flag" ] && [ ! -L ${dir}/"$flag" ] || exit 1; printf '%s\\n' "$flag"; fi
 done
+${Object.hasOwn(expected, 'qdisc') ? `[ -f ${dir}/qdisc ] && [ ! -L ${dir}/qdisc ] || exit 1; printf 'qdisc=%s\\n' "$(cat ${dir}/qdisc)"` : ''}
 printf 'CONFIG_READ_OK\\n'`;
 }
 export function configMatches(expected, output) {
   validateExpected(expected);
   const expectedLines = ['CONFIG_READ_OK', `wlan_${expected.wlanAlgo}`, `rmnet_data_${expected.rmnetAlgo}`];
+  if (Object.hasOwn(expected, 'qdisc')) expectedLines.push(`qdisc=${expected.qdisc}`);
   if (expected.killConnections) expectedLines.push('kill_connections');
   if (expected.initcwndInitrwnd) expectedLines.push('initcwnd_initrwnd');
   const actual = output.trim().split('\n').map(line => line.trim()).sort();
@@ -53,15 +67,17 @@ export function configWriteCommand(expected) {
     return `touch ${selected} && for f in ${shellQuote(expected.dir)}/${prefix}_*; do [ "$f" = ${selected} ] || rm -f "$f" || exit 1; done`;
   };
   const flag = (name, on) => `${on ? 'touch' : 'rm -f'} ${shellQuote(`${expected.dir}/${name}`)}`;
-  return marker('wlan', expected.wlanAlgo) + ` && ${marker('rmnet_data', expected.rmnetAlgo)}`
-    + ` && ${flag('pacing_ca', false)} && ${flag('pacing_ss', false)}`
+  const qdisc = Object.hasOwn(expected, 'qdisc')
+    ? `[ ! -L ${shellQuote(`${expected.dir}/qdisc`)} ] && { [ ! -e ${shellQuote(`${expected.dir}/qdisc`)} ] || [ -f ${shellQuote(`${expected.dir}/qdisc`)} ]; } && printf '%s\\n' ${shellQuote(expected.qdisc)} > ${shellQuote(`${expected.dir}/qdisc`)} && ` : '';
+  return qdisc + marker('wlan', expected.wlanAlgo) + ` && ${marker('rmnet_data', expected.rmnetAlgo)}`
     + ` && ${flag('kill_connections', expected.killConnections)} && ${flag('initcwnd_initrwnd', expected.initcwndInitrwnd)}`;
 }
-export async function saveOrdinaryConfig(expected, availableAlgorithms) {
+export async function saveOrdinaryConfig(expected, availableAlgorithms, qdiscCapabilities = []) {
   return runVerifiedWrite('settings', expected, {
     validate() {
       validateExpected(expected);
       if (!availableAlgorithms.includes(expected.wlanAlgo) || !availableAlgorithms.includes(expected.rmnetAlgo)) throw new Error('Unsupported algorithm');
+      if (Object.hasOwn(expected, 'qdisc') && !qdiscCapabilities.some(item => item.name === expected.qdisc && item.state === 'supported')) throw new Error('Unsupported qdisc');
     },
     dispatch: () => exec(configWriteCommand(expected)),
     readAndMatch: readConfigMatches,

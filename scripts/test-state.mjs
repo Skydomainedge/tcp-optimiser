@@ -94,7 +94,7 @@ test('readback shell enumerates exact markers and flags, catches leftovers and s
     assert.equal(c.configMatches(expected, execFileSync('sh', ['-c', command], { encoding: 'utf8' })), true);
     fs.writeFileSync(path.join(dir, 'wlan_reno'), '');
     assert.equal(c.configMatches(expected, execFileSync('sh', ['-c', command], { encoding: 'utf8' })), false);
-    fs.symlinkSync('/missing', path.join(dir, 'pacing_ca'));
+    fs.symlinkSync('/missing', path.join(dir, 'initcwnd_initrwnd'));
     assert.throws(() => execFileSync('sh', ['-c', command], { stdio: 'pipe' }));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
@@ -110,38 +110,104 @@ test('disabled common write exports cannot dispatch and repair invalidates real 
 });
 test('actual settings page keeps newer dirty edits while a save resolves and only confirms on request', async () => {
   class Element {
-    constructor(id = '') { this.id = id; this.listeners = {}; this.checked = false; this.disabled = false; this.dataset = {}; this.children = []; this.classList = { toggle() {}, add() {}, remove() {}, contains() { return false; } }; }
+    constructor(id = '') { this.id = id; this.listeners = {}; this.checked = false; this.disabled = false; this.dataset = {}; this.children = []; this.classes = new Set(); this.classList = { toggle: (name, on) => on ? this.classes.add(name) : this.classes.delete(name), add: name => this.classes.add(name), remove: name => this.classes.delete(name), contains: name => this.classes.has(name) }; }
     addEventListener(name, fn) { this.listeners[name] = fn; }
     setAttribute() {}
     appendChild(child) { this.children.push(child); }
     append(...children) { this.children.push(...children); }
     after(child) { elements.set(child.textContent || 'note', child); }
-    querySelectorAll() { return []; }
+    querySelectorAll() { return this.children.filter(child => child.dataset.qdisc); }
     querySelector() { return null; }
   }
   const elements = new Map();
-  for (const id of ['kill-connections', 'initcwnd-initrwnd', 'apply-btn', 'force-apply-btn', 'debug-toggle']) elements.set(id, new Element(id));
-  const document = { getElementById: id => elements.get(id) || null, querySelectorAll: () => [], createElement: () => new Element() };
-  const c = harness(storage(), { document, window: {}, toast() {}, disableDeviceControl: el => { if (el) el.disabled = true; }, WRITE_DISABLED_NOTICE: 'disabled', SAVE_NOTICE: 'saved', UNKNOWN_NOTICE: 'unknown',
+  for (const id of ['kill-connections', 'initcwnd-initrwnd', 'apply-btn', 'force-apply-btn', 'debug-toggle', 'qdisc-chips']) elements.set(id, new Element(id));
+  const document = { getElementById: id => elements.get(id) || null, querySelectorAll: selector => selector.includes('#qdisc-chips') ? elements.get('qdisc-chips').children : [], createElement: () => new Element() };
+  const c = harness(storage(), { document, installPolicyRequest: btn => btn.disabled = false, window: { confirm: () => true }, toast() {}, disableDeviceControl: el => { if (el) el.disabled = true; }, WRITE_DISABLED_NOTICE: 'disabled', SAVE_NOTICE: 'saved', UNKNOWN_NOTICE: 'unknown',
     I18N: { t: key => key }, router_state: { moduleInformation: { moduleDir: '/data/adb/modules/tcp_optimiser' }, settingsPageParams: { wlanAlgo: 'cubic', rmnetAlgo: 'cubic', killConnections: false, initcwndInitrwnd: false }, available_algorithms: ['cubic', 'bbr'] },
-    getDefaultQdisc: async () => 'fq', getQdiscCapabilities: async () => [], fetchIsConfigFile: async () => false,
-    ordinaryExpected: (dir, value) => ({ dir, ...value }),
+    ALL_QDISCS: ['fq', 'fq_codel'], getQdiscDescription: q => q,
+    getDefaultQdisc: async () => 'fq', getQdiscCapabilities: async () => [{ name: 'fq', state: 'supported' }, { name: 'fq_codel', state: 'unsupported' }], fetchIsConfigFile: async () => false,
+    execReadOnly: async () => ({ stdout: '' }), shellQuote: value => `'${value}'`,
   });
   Object.assign(c, c.api);
+  vm.runInContext(safetySource, c);
   const settings = fs.readFileSync(new URL('../webroot/js/settings.js', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
-  vm.runInContext(settings, c);
-  let resolve; let confirms = 0;
-  c.saveOrdinaryConfig = () => new Promise(r => { resolve = r; });
+  const preview = fs.readFileSync(new URL('../webroot/js/policy-preview.js', import.meta.url), 'utf8').replace(/^export /gm, '');
+  vm.runInContext(preview + '\n' + settings, c);
+  let resolve; let confirms = 0; let saves = 0; let savedExpected;
+  c.saveOrdinaryConfig = expected => { saves++; savedExpected = expected; return new Promise(r => { resolve = r; }); };
   c.confirmOrdinaryConfig = async () => { confirms++; return true; };
   await c.initSettings();
-  assert.equal(elements.get('force-apply-btn').disabled, true);
-  assert.equal(elements.get('debug-toggle').disabled, true);
+  assert.equal(elements.get('force-apply-btn').disabled, false);
+  assert.equal(typeof elements.get('debug-toggle').listeners.change, 'function');
+  const chips = elements.get('qdisc-chips').children;
+  assert.equal(chips[0].disabled, false); assert.equal(chips[1].disabled, true);
+  chips[0].listeners.click();
+  assert.equal(vm.runInContext('settingsDraft.snapshot().value.qdisc', c), 'fq');
+  let previewText;
+  c.window.confirm = message => { previewText = message; return false; };
+  await elements.get('apply-btn').listeners.click();
+  assert.match(previewText, /qdisc: null → fq/); assert.equal(saves, 0);
+  const preset = { wlanAlgo: 'bbr', cellAlgo: 'cubic', killConnections: false, initcwndInitrwnd: false, qdisc: 'fq_codel' };
+  await c.applyPreset(preset);
+  assert.equal(vm.runInContext('settingsDraft.snapshot().value.qdisc', c), 'fq');
+  await c.applyPreset({ ...preset, qdisc: 'fq' });
+  assert.equal(chips[0].classList.contains('selected'), true);
+  c.window.confirm = () => true;
   const kill = elements.get('kill-connections'); kill.checked = true; kill.listeners.change();
   const saving = elements.get('apply-btn').listeners.click();
+  await Promise.resolve();
+  assert.equal(savedExpected.qdisc, 'fq'); assert.equal(saves, 1);
   kill.checked = false; kill.listeners.change(); resolve(true); await saving;
   assert.equal(vm.runInContext('settingsDraft.dirty', c), true);
   assert.equal(vm.runInContext('settingsDraft.snapshot().value.killConnections', c), false);
   assert.equal(confirms, 0);
-  const confirmation = [...elements.values()].find(el => String(el.textContent).includes('Confirm pending'));
+  const confirmation = [...elements.values()].find(el => el.dataset?.i18n === 'policy_recheck');
   await confirmation.listeners.click(); assert.equal(confirms, 1);
+});
+
+test('qdisc shell saves module override only and preserves untouched qdisc and pacing files', () => {
+  const c = harness(storage(), { shellQuote: value => `'${value}'` }); vm.runInContext(safetySource, c);
+  const base = { dir: '/data/adb/modules/tcp_optimiser', wlanAlgo: 'bbr', rmnetAlgo: 'cubic', killConnections: false, initcwndInitrwnd: false };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tcp-qdisc-'));
+  const run = command => execFileSync('sh', ['-c', command.replaceAll(base.dir, dir)], { encoding: 'utf8' });
+  try {
+    fs.writeFileSync(path.join(dir, 'qdisc'), 'fq_codel\n');
+    fs.writeFileSync(path.join(dir, 'pacing_ca'), '180\n');
+    fs.writeFileSync(path.join(dir, 'pacing_ss'), '250\n');
+    const unchanged = c.ordinaryExpected(base.dir, { ...base, qdisc: 'fq_codel' }, { qdisc: 'fq_codel' });
+    assert.equal(Object.hasOwn(unchanged, 'qdisc'), false);
+    assert.doesNotMatch(c.configWriteCommand(unchanged), /qdisc|pacing|\/proc\/|sysctl|tc /);
+    run(c.configWriteCommand(unchanged));
+    assert.equal(fs.readFileSync(path.join(dir, 'qdisc'), 'utf8'), 'fq_codel\n');
+    const changed = c.ordinaryExpected(base.dir, { ...base, qdisc: 'fq' }, { qdisc: 'fq_codel' });
+    assert.equal(changed.qdisc, 'fq');
+    run(c.configWriteCommand(changed));
+    assert.equal(fs.readFileSync(path.join(dir, 'qdisc'), 'utf8'), 'fq\n');
+    assert.equal(c.configMatches(changed, run(c.configReadCommand(changed))), true);
+    assert.equal(c.configMatches({ ...changed, qdisc: 'cake' }, run(c.configReadCommand(changed))), false);
+    for (const [name, value] of [['pacing_ca', '180\n'], ['pacing_ss', '250\n']]) assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), value);
+    fs.unlinkSync(path.join(dir, 'qdisc'));
+    fs.symlinkSync('pacing_ca', path.join(dir, 'qdisc'));
+    assert.throws(() => run(c.configWriteCommand(changed)));
+    assert.equal(fs.readFileSync(path.join(dir, 'pacing_ca'), 'utf8'), '180\n');
+    assert.throws(() => run(c.configReadCommand(changed)));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('unsupported qdisc never dispatches; uncertain qdisc save recovers via read-only after reload', async () => {
+  const journal = storage(); let writes = 0; let reads = 0; let value = 'fq_codel';
+  const deps = {
+    shellQuote: value => `'${value}'`,
+    exec: async () => { writes++; },
+    execReadOnly: async () => { reads++; return { stdout: `wlan_bbr\nrmnet_data_cubic\nqdisc=${value}\nCONFIG_READ_OK\n` }; },
+  };
+  const c = harness(journal, deps); vm.runInContext(safetySource, c);
+  const expected = { dir: '/data/adb/modules/tcp_optimiser', wlanAlgo: 'bbr', rmnetAlgo: 'cubic', killConnections: false, initcwndInitrwnd: false, qdisc: 'fq' };
+  assert.equal(await c.saveOrdinaryConfig(expected, ['bbr', 'cubic'], [{ name: 'fq', state: 'unknown' }]), false);
+  assert.equal(writes, 0); assert.equal(c.api.isWriteBlocked(), false);
+  assert.equal(await c.saveOrdinaryConfig(expected, ['bbr', 'cubic'], [{ name: 'fq', state: 'supported' }]), false);
+  assert.equal(writes, 1); assert.equal(c.api.writeStatus('settings'), 'unknown');
+  const next = harness(journal, deps); vm.runInContext(safetySource, next); value = 'fq';
+  assert.equal(await next.confirmOrdinaryConfig(), true);
+  assert.equal(writes, 1); assert.equal(reads, 2); assert.equal(next.api.isWriteBlocked(), false);
 });
