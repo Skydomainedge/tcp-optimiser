@@ -1,4 +1,4 @@
-import { exec, toast, moduleInfo, shellQuote, isBridgeAvailable } from './kernelsu.js';
+import { exec, toast, moduleInfo, shellQuote, isBridgeAvailable, reportProbeFailure } from './kernelsu.js';
 import I18N from './i18n.js';
 import router_state from './router.js';
 import { addLog } from './logs.js';
@@ -65,10 +65,10 @@ export async function updateModuleInformation() {
 export async function getModuleActiveState() {
 	try {
 		const pidFile = `${router_state.moduleInformation.moduleDir}/daemon.pid`;
-		const { stdout: flag } = await exec(`pid=$(cat ${shellQuote(pidFile)} 2>/dev/null); case "$pid" in ''|*[!0-9]*) exit 0 ;; esac; [ -r "/proc/$pid/cmdline" ] && tr '\\000' ' ' < "/proc/$pid/cmdline" | grep -q 'tcp_optimiser' && printf '1\\n'`);
+		const { stdout: flag } = await exec(`pid=$(cat ${shellQuote(pidFile)} 2>/dev/null); case "$pid" in ''|*[!0-9]*) exit 0 ;; esac; if [ -r "/proc/$pid/cmdline" ]; then tr '\\000' ' ' < "/proc/$pid/cmdline" | grep -q 'tcp_optimiser' && printf '1\\n'; fi; exit 0`);
 		return flag.trim() === "1";
 	} catch (error) {
-		return false;
+		throw error;
 	}
 }
 
@@ -93,7 +93,7 @@ printf '%s\\n' "$iface"`);
 	} catch (error) {
 		console.error('Error fetching active interface:', error);
 		addLog('Error fetching active interface.');
-		return "error";
+		throw error;
 	}
 }
 
@@ -104,19 +104,16 @@ export async function get_active_algorithm() {
 	} catch (error) {
 		console.error('Error fetching active algorithm:', error);
 		addLog('Error fetching active algorithm.');
-		return "error";
+		throw error;
 	}
 }
 
 export async function getInitcwndInitrwndValue() {
-	try {
-		const { stdout: initcwndInitrwndValueOutput } = await exec(`ip route show | grep -o 'initcwnd [0-9]* initrwnd [0-9]*'`);
-		const initcwndInitrwndValues = initcwndInitrwndValueOutput.trim().split(/\s+/).filter((_, i) => i % 2 === 1);
-		return initcwndInitrwndValues;
-	} catch (error) {
-		console.error('Error fetching initcwnd/initrwnd:', error);
-		return [];
-	}
+	// No configured window is a successful empty result; do not mask ip failures.
+	const { stdout } = await exec(`# init-window-read
+routes=$(ip route show) || exit $?
+printf '%s\\n' "$routes" | awk '{for(i=1;i<NF;i++) if($i=="initcwnd" || $i=="initrwnd") print $(i+1)}'`);
+	return stdout.trim() ? stdout.trim().split(/\s+/).filter(value => /^\d+$/.test(value)) : [];
 }
 
 export async function get_wifi_calling_state() {
@@ -152,13 +149,30 @@ export async function getDefaultQdisc() {
 	}
 }
 
+// Defer bridge work until after a paint opportunity. Hidden WebViews may not
+// deliver rAF, so use a bounded fallback; this is scheduling, not cancellation.
+export function deferAfterPaint(task) {
+	let queued = false;
+	const enqueue = () => {
+		if (queued) return;
+		queued = true;
+		clearTimeout(fallback);
+		setTimeout(task, 0);
+	};
+	const fallback = setTimeout(enqueue, 100);
+	if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => requestAnimationFrame(enqueue));
+}
+
+export function nextPaint() {
+	return new Promise(resolve => deferAfterPaint(resolve));
+}
+
 const runtimeSnapshotCache = new Map();
 const runtimeSnapshotCheckedAt = new Map();
 
 function rustBinaryCommand(marker, subcommand) {
 	const dir = router_state.moduleInformation?.moduleDir || '/data/adb/modules/tcp_optimiser';
-	return `# ${marker}
-moddir=${shellQuote(dir)}
+	const body = `moddir=${shellQuote(dir)}
 case "$(getprop ro.product.cpu.abi 2>/dev/null)" in
 	arm64-v8a) rust_abi=arm64-v8a ;;
 	armeabi-v7a|armeabi) rust_abi=armeabi-v7a ;;
@@ -169,7 +183,12 @@ rust_bin="$moddir/bin/$rust_abi/tcp_optimiser"
 [ -x "$rust_bin" ] || exit 127
 export TCP_OPTIMISER_MODULE_DIR="$moddir"
 export PATH="/data/adb/ksu/bin:/system/bin:/system/xbin:$PATH"
-exec "$rust_bin" ${subcommand}`;
+"$rust_bin" ${subcommand}`;
+	const quotedBody = shellQuote(body);
+	// KernelSU exec is synchronous on some hosts; isolate all exports/assignments
+	// and use a real shell timeout when available. JS timers cannot interrupt it.
+	return `# ${marker}
+if command -v timeout >/dev/null 2>&1; then timeout 12s sh -c ${quotedBody}; else sh -c ${quotedBody}; fi`;
 }
 
 export async function getRuntimeSnapshot(force = false, includeStats = false) {
@@ -181,7 +200,9 @@ export async function getRuntimeSnapshot(force = false, includeStats = false) {
 	const subcommand = includeStats ? 'status' : 'status --runtime-only';
 	const { stdout } = await exec(rustBinaryCommand('runtime-status-snapshot', subcommand));
 	const snapshot = JSON.parse(stdout.trim());
-	if (!snapshot || typeof snapshot !== 'object' || !snapshot.active_iface || !snapshot.verification) {
+	if (!snapshot || typeof snapshot !== 'object' || typeof snapshot.module_active !== 'boolean'
+		|| typeof snapshot.active_iface !== 'string' || typeof snapshot.algorithm !== 'string'
+		|| typeof snapshot.default_qdisc !== 'string' || !snapshot.verification || typeof snapshot.verification !== 'object') {
 		throw new Error('Invalid runtime status payload');
 	}
 	runtimeSnapshotCache.set(cacheKey, snapshot);
@@ -202,10 +223,16 @@ export async function repairRuntimePolicy() {
 
 let proxyStatusCache = null;
 let proxyStatusCheckedAt = 0;
+let proxyStatusInFlight = null;
 
-export async function getProxyStatus(force = false) {
-	const now = Date.now();
-	if (!force && proxyStatusCache && now - proxyStatusCheckedAt < 30000) return proxyStatusCache;
+export function getProxyStatus(force = false) {
+	if (proxyStatusInFlight) return proxyStatusInFlight;
+	if (!force && proxyStatusCache && Date.now() - proxyStatusCheckedAt < 30000) return Promise.resolve(proxyStatusCache);
+	proxyStatusInFlight = readProxyStatus().finally(() => { proxyStatusInFlight = null; });
+	return proxyStatusInFlight;
+}
+
+async function readProxyStatus() {
 	try {
 		const { stdout } = await exec(`# proxy-status-probe
 proc_rows=$(
@@ -213,10 +240,10 @@ proc_rows=$(
 		pid=\${file#/proc/}; pid=\${pid%/cmdline}
 		[ "$pid" = "$$" ] && continue
 		[ -r "$file" ] || continue
-		cmdline=$(tr '\\000' ' ' < "$file" 2>/dev/null)
 		exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null)
+		cmdline=
 		name=$(basename "$exe" 2>/dev/null)
-		[ -n "$name" ] || { name=$(printf '%s' "$cmdline" | awk '{print $1}'); name=$(basename "$name" 2>/dev/null); }
+		[ -n "$name" ] || { name=$(tr '\\000' ' ' < "$file" 2>/dev/null | awk '{print $1}'); name=$(basename "$name" 2>/dev/null); }
 		lower=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
 		case "$lower" in
 			mihomo) family=mihomo ;;
@@ -227,7 +254,7 @@ proc_rows=$(
 			nekobox|nekoray|hiddify|trojan|naive|hysteria|tuic|surfing) family=other ;;
 			*) continue ;;
 		esac
-		printf '%s|%s|%s\\n' "$pid" "$family" "$cmdline"
+		printf '%s|%s\\n' "$pid" "$family"
 	done
 )
 has_mihomo=0; has_clash=0; has_singbox=0; has_v2ray=0; has_ss=0; has_other=0
@@ -247,11 +274,9 @@ core_label=
 [ -z "$core_key" ] && [ "$has_ss" -eq 1 ] && { core_key=shadowsocks; core_label=Shadowsocks; }
 [ -z "$core_key" ] && [ "$has_other" -eq 1 ] && { core_key=other; core_label='Other proxy'; }
 core_pid=
-core_cmd=
 if [ "$count" -eq 1 ]; then
 	core_row=$(printf '%s\\n' "$proc_rows" | awk -F'|' -v family="$core_key" '$2 == family { print; exit }')
 	core_pid=$(printf '%s' "$core_row" | cut -d'|' -f1)
-	core_cmd=$(printf '%s' "$core_row" | cut -d'|' -f3-)
 fi
 tproxy=0
 rules=$({ iptables-save -t mangle 2>/dev/null || iptables -t mangle -S 2>/dev/null; ip6tables-save -t mangle 2>/dev/null; nft list ruleset 2>/dev/null; })
@@ -316,7 +341,6 @@ fi
 core_version=
 if [ "$count" -eq 1 ] && [ -n "$core_pid" ]; then
 	exe=$(readlink -f "/proc/$core_pid/exe" 2>/dev/null)
-	[ -x "$exe" ] || exe=\${core_cmd%% *}
 	if [ -x "$exe" ]; then
 		case "$core_key" in
 			mihomo|clash) version_args='-v' ;;
@@ -325,8 +349,6 @@ if [ "$count" -eq 1 ] && [ -n "$core_pid" ]; then
 		esac
 		if command -v timeout >/dev/null 2>&1; then
 			core_version=$(timeout 2 "$exe" $version_args 2>&1 | head -1)
-		else
-			core_version=$("$exe" $version_args 2>&1 | head -1)
 		fi
 	fi
 fi
@@ -350,8 +372,9 @@ printf 'mode=%s\\n' "$mode"`);
 			if (separator > 0) fields[line.slice(0, separator)] = line.slice(separator + 1).trim();
 		}
 		const valid = /^(mihomo|mihomo_tproxy|clash|clash_tproxy|sing-box|sing-box_tproxy|v2ray|v2ray_tproxy|shadowsocks|shadowsocks_tproxy|other|other_tproxy|tproxy|vpn|multiple|none)$/.test(fields.status);
+		if (!valid) throw new Error('Invalid proxy status payload');
 		proxyStatusCache = {
-			status: valid ? fields.status : 'unknown',
+			status: fields.status,
 			coreName: fields.core || '',
 			coreVersion: fields.version || '',
 			packageName: fields.package || '',
@@ -360,12 +383,12 @@ printf 'mode=%s\\n' "$mode"`);
 			managerId: fields.manager_id || '',
 			mode: fields.mode || '',
 		};
-		proxyStatusCheckedAt = now;
+		proxyStatusCheckedAt = Date.now();
 		return proxyStatusCache;
 	} catch (error) {
-		console.error('Error detecting proxy:', error);
-		proxyStatusCache = { status: 'unknown', coreName: '', coreVersion: '', packageName: '', appName: '', managerType: '', managerId: '', mode: '' };
-		proxyStatusCheckedAt = now - 25000;
+		reportProbeFailure('proxy-status', error);
+		proxyStatusCache ||= { status: 'unknown', coreName: '', coreVersion: '', packageName: '', appName: '', managerType: '', managerId: '', mode: '' };
+		proxyStatusCheckedAt = Date.now() - 25000;
 		return proxyStatusCache;
 	}
 }
@@ -383,29 +406,52 @@ export async function getHostsStatus() {
 
 let qdiscCapabilityCache = null;
 let qdiscCapabilityCheckedAt = 0;
+let qdiscCapabilityInFlight = null;
 
-export async function getQdiscCapabilities(force = false) {
-	const now = Date.now();
-	if (!force && qdiscCapabilityCache && now - qdiscCapabilityCheckedAt < 60000) {
-		return qdiscCapabilityCache;
-	}
+export function getQdiscCapabilities(force = false) {
+	if (qdiscCapabilityInFlight) return qdiscCapabilityInFlight;
+	if (!force && qdiscCapabilityCache && Date.now() - qdiscCapabilityCheckedAt < 60000) return Promise.resolve(qdiscCapabilityCache);
+	qdiscCapabilityInFlight = readQdiscCapabilities().finally(() => { qdiscCapabilityInFlight = null; });
+	return qdiscCapabilityInFlight;
+}
 
+async function readQdiscCapabilities() {
 	const names = ALL_QDISCS.map(shellQuote).join(' ');
-	const command = `# qdisc-capability-probe
-current=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null); for q in ${names}; do state=unknown; if [ "$q" = "$current" ]; then state=supported; elif command -v tc >/dev/null 2>&1; then probe=$(tc qdisc add dev lo root "$q" help 2>&1); rc=$?; if printf '%s' "$probe" | grep -qiE 'unknown qdisc|qdisc kind is unknown|specified qdisc.*unknown|operation not supported|not supported'; then state=unsupported; elif [ -n "$probe" ] || [ "$rc" -eq 0 ]; then state=supported; fi; fi; printf '%s:%s\n' "$q" "$state"; done`;
 	try {
-		const { stdout } = await exec(command);
-		const byName = new Map(stdout.split('\n')
-			.map(line => line.trim().split(':', 2))
-			.filter(([name, state]) => ALL_QDISCS.includes(name) && ['supported', 'unsupported'].includes(state)));
-		qdiscCapabilityCache = ALL_QDISCS.map(name => ({
-			name,
-			state: ['supported', 'unsupported'].includes(byName.get(name)) ? byName.get(name) : 'unknown',
-		}));
+		// /proc/config.gz is the running kernel's config, unlike a possibly stale
+		// /boot config. Only built-in (=y), loaded modules and active queues prove
+		// availability; =m without a loaded module remains unknown.
+		const { stdout } = await exec(`# qdisc-capability-read-only
+current=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null)
+queues=$(tc qdisc show 2>/dev/null | awk '$1=="qdisc"{print $2}')
+config=
+if [ -r /proc/config.gz ] && command -v zcat >/dev/null 2>&1; then config=$(zcat /proc/config.gz 2>/dev/null); fi
+for q in ${names}; do
+ state=unknown
+ case "$q" in
+  fq) symbol=NET_SCH_FQ; module=sch_fq ;;
+  fq_codel) symbol=NET_SCH_FQ_CODEL; module=sch_fq_codel ;;
+  cake) symbol=NET_SCH_CAKE; module=sch_cake ;;
+  codel) symbol=NET_SCH_CODEL; module=sch_codel ;;
+  fq_pie) symbol=NET_SCH_FQ_PIE; module=sch_fq_pie ;;
+  pie) symbol=NET_SCH_PIE; module=sch_pie ;;
+  pfifo|pfifo_fast|pfifo_head_drop) symbol=; module= ;;
+ esac
+ if [ "$q" = "$current" ] || printf '%s\\n' "$queues" | grep -qx "$q"; then state=supported
+ elif [ -n "$symbol" ] && printf '%s\\n' "$config" | grep -qx "CONFIG_$symbol=y"; then state=supported
+ elif [ -n "$module" ] && [ -d "/sys/module/$module" ]; then state=supported
+ fi
+ printf '%s:%s\\n' "$q" "$state"
+done`);
+		const byName = new Map(stdout.split('\n').map(line => line.trim().split(':', 2)));
+		if (!ALL_QDISCS.every(name => ['supported', 'unknown'].includes(byName.get(name)))) throw new Error('Invalid qdisc capability payload');
+		qdiscCapabilityCache = ALL_QDISCS.map(name => ({ name, state: byName.get(name) }));
+		qdiscCapabilityCheckedAt = Date.now();
 	} catch (error) {
-		qdiscCapabilityCache = ALL_QDISCS.map(name => ({ name, state: 'unknown' }));
+		reportProbeFailure('qdisc-capability', error);
+		qdiscCapabilityCache ||= ALL_QDISCS.map(name => ({ name, state: 'unknown' }));
+		qdiscCapabilityCheckedAt = Date.now() - 55000;
 	}
-	qdiscCapabilityCheckedAt = now;
 	return qdiscCapabilityCache;
 }
 

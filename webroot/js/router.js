@@ -1,6 +1,6 @@
 import { exec } from './kernelsu.js';
 import I18N from './i18n.js';
-import { updateModuleInformation } from './common.js';
+import { updateModuleInformation, nextPaint, deferAfterPaint } from './common.js';
 import { updateModuleStatus, initHome, updateHomeUI } from './home.js';
 import { initLogs, read_log_file, updateLogsUI } from './logs.js';
 import { initSettings, syncAdvancedNavVisibility } from './settings.js';
@@ -128,11 +128,17 @@ const startRealtimeUpdater = () => {
 };
 
 document.addEventListener('DOMContentLoaded', async () => {
+	// Bind navigation and reveal the shell before any bridge or theme probes.
+	document.querySelectorAll('.nav-item').forEach(item => {
+		item.addEventListener('click', (e) => { e.preventDefault(); showPage(item.dataset.page); });
+	});
+	showPage('home', false);
+	history.replaceState({ page: 'home' }, '', '#home');
 	await I18N.init();
 	syncAdvancedNavVisibility();
 	initMotion();
-	await initDynamicColorTheme();
-	await updateModuleInformation();
+	// Do not reset a navigation choice made while translations were loading.
+	showPage(router_state.current_active_page, false);
 
 	document.querySelectorAll('.link-chip').forEach(chip => {
 		chip.addEventListener('click', async (e) => {
@@ -144,29 +150,31 @@ document.addEventListener('DOMContentLoaded', async () => {
 		});
 	});
 
-	document.querySelectorAll('.nav-item').forEach(item => {
-		item.addEventListener('click', (e) => {
-			e.preventDefault();
-			showPage(item.dataset.page);
-		});
-	});
-
 	window._debug?.init();
 	await initHome();
 	initLogs();
 	initStatsUI();
 	router_state.isInitializing = false;
+	updateHomeUI();
+	// A synchronous host bridge cannot be interrupted by Promise timers. Let
+	// the interactive shell paint before entering it for the first time.
+	await nextPaint();
+	await updateModuleInformation();
 	if (router_state.moduleInformation) {
+		if (['settings', 'adv'].includes(router_state.current_active_page)) void ensureSettingsInitialized();
 		await updateModuleStatus();
 		lastStatusUpdate = Date.now();
 	} else {
 		router_state.homePageParams.module_status = 'NotInstalled';
 	}
 
-	showPage('home', false);
-	history.replaceState({ page: 'home' }, '', '#home');
 	await updateUI();
 	startRealtimeUpdater();
+	// Invoking an async function immediately still enters its synchronous
+	// bridge prefix. Start optional palette work only after core + another paint.
+	deferAfterPaint(() => {
+		void initDynamicColorTheme().catch(() => console.warn('Dynamic theme unavailable; fallback retained.'));
+	});
 
 	document.addEventListener('i18n-changed', () => {
 		// I18N.applyToDOM restores static placeholders (including the global
