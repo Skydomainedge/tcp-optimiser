@@ -1,0 +1,12 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+const config = await readFile(new URL('../src/config.rs', import.meta.url), 'utf8');
+const daemon = await readFile(new URL('../src/daemon.rs', import.meta.url), 'utf8');
+const caps = await readFile(new URL('../webroot/js/capabilities.js', import.meta.url), 'utf8');
+assert.match(config, /"westwood_plus"/);
+assert.doesNotMatch(config, /value == "dctcp[-_]reno"/);
+assert.match(daemon, /Exact kernel name wins/);
+assert.match(daemon, /westwood", "westwood_plus/);
+assert.match(caps, /'westwood_plus', 'westwood'/);
+assert.match(caps, /veno:/);
+console.log('algorithm alias smoke tests passed');

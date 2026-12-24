@@ -428,7 +428,7 @@ if [ -r /proc/config.gz ]; then
   if command -v zcat >/dev/null 2>&1; then zcat /proc/config.gz
   elif command -v gzip >/dev/null 2>&1; then gzip -dc /proc/config.gz
   fi
- } 2>/dev/null | grep -E '^CONFIG_NET_SCH_(FQ|FQ_CODEL|CODEL|CAKE|FQ_PIE|PIE)=y$' | sort -u)
+ } 2>/dev/null | grep -E '^CONFIG_NET_SCH_(FQ|FQ_CODEL|CODEL|CAKE|FQ_PIE|PIE|FIFO)=y$' | sort -u)
 fi
 for q in ${names}; do
  state=unknown
@@ -439,7 +439,8 @@ for q in ${names}; do
   codel) symbol=NET_SCH_CODEL; module=sch_codel ;;
   fq_pie) symbol=NET_SCH_FQ_PIE; module=sch_fq_pie ;;
   pie) symbol=NET_SCH_PIE; module=sch_pie ;;
-  pfifo|pfifo_fast|pfifo_head_drop) symbol=; module= ;;
+  pfifo|pfifo_head_drop) symbol=NET_SCH_FIFO; module=sch_fifo ;;
+  pfifo_fast) symbol=; module= ;;
  esac
  if [ "$q" = "$current" ] || printf '%s\\n' "$queues" | grep -qx "$q"; then state=supported
  elif [ -n "$symbol" ] && printf '%s\\n' "$config" | grep -qx "CONFIG_$symbol=y"; then state=supported

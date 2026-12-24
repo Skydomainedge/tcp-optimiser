@@ -23,7 +23,10 @@ async function getSelectedAlgorithm(prefix) {
 			.map(name => name.trim())
 			.filter(name => name.startsWith(`${prefix}_`))
 			.map(name => name.slice(prefix.length + 1));
-		const trimmed = ALL_ALGOS.find(algo => selected.includes(algo)) || '';
+		const available = router_state.available_algorithms;
+		const exact = ALL_ALGOS.find(algo => selected.includes(algo) && available.includes(algo));
+		const alias = ['westwood', 'westwood_plus'].find(id => available.includes(id) && selected.includes(id === 'westwood' ? 'westwood_plus' : 'westwood'));
+		const trimmed = exact || alias || ALL_ALGOS.find(algo => selected.includes(algo)) || '';
 		if (prefix === "wlan") router_state.settingsPageParams.wlanAlgo = trimmed;
 		else if (prefix === "rmnet_data") router_state.settingsPageParams.rmnetAlgo = trimmed;
 		return trimmed;
@@ -96,7 +99,7 @@ function buildAlgoChips(containerId, selectedAlgo, onClick) {
 		chip.title = `${algorithmDescription} · ${capabilityLabel}`;
 		chip.setAttribute('aria-label', `${algo}: ${capabilityLabel}. ${algorithmDescription}`);
 		const label = document.createElement('span');
-		label.textContent = algo === 'westwood' ? 'Westwood+' : algo;
+		label.textContent = algo.startsWith('westwood') ? 'Westwood+' : algo;
 		chip.appendChild(label);
 		if (!supported.has(algo)) {
 			chip.classList.add('unsupported');
@@ -795,8 +798,7 @@ function initPresets() {
 		const isBuiltin = idx < builtin.length;
 		const qdiscSupported = router_state.qdiscCapabilities
 			.some(item => item.name === preset.qdisc && item.state === 'supported');
-		const compatible = router_state.available_algorithms.includes(preset.wlanAlgo)
-			&& router_state.available_algorithms.includes(preset.cellAlgo);
+		const compatible = [preset.wlanAlgo, preset.cellAlgo].every(a => router_state.available_algorithms.includes(a) || (a === 'westwood' && router_state.available_algorithms.includes('westwood_plus')) || (a === 'westwood_plus' && router_state.available_algorithms.includes('westwood')));
 		const chip = document.createElement('button');
 		chip.className = 'preset-chip';
 		chip.dataset.name = preset.name;
@@ -939,7 +941,11 @@ async function buildCurrentPreset() {
 async function applyPreset(preset) {
     const supportedQdisc = router_state.qdiscCapabilities.some(item => item.name === preset.qdisc && item.state === 'supported');
     const supportedAlgorithms = router_state.available_algorithms;
-    const supported = supportedAlgorithms.includes(preset.wlanAlgo) && supportedAlgorithms.includes(preset.cellAlgo);
+    const supported = [preset.wlanAlgo, preset.cellAlgo].every(a => supportedAlgorithms.includes(a) || ((a === 'westwood' || a === 'westwood_plus') && (supportedAlgorithms.includes('westwood') || supportedAlgorithms.includes('westwood_plus'))));
+    if (supported) {
+        const resolve = name => supportedAlgorithms.includes(name) ? name : name === 'westwood' ? 'westwood_plus' : 'westwood';
+        preset = { ...preset, wlanAlgo: resolve(preset.wlanAlgo), cellAlgo: resolve(preset.cellAlgo) };
+    }
     if (!supported) { toast(I18N.t('capability_unsupported')); return false; }
     settingsDraft.edit({ wlanAlgo: preset.wlanAlgo, rmnetAlgo: preset.cellAlgo,
         killConnections: preset.killConnections, initcwndInitrwnd: preset.initcwndInitrwnd, ...(supportedQdisc ? { qdisc: preset.qdisc } : {}) });
