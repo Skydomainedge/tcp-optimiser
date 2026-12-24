@@ -293,5 +293,6 @@
   "debug_desc": "Show WebUI commands and console events in the debug overlay; daemon events are also written to debug.log. A quick-access button appears while enabled.",
   "debug_on": "Debug mode enabled",
   "debug_off": "Debug mode disabled"
-
+,
+  "lang_auto": "Follow system"
 }

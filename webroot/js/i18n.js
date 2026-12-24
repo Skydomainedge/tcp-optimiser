@@ -2,6 +2,31 @@ const I18N = {
 	source: {},
 	translations: {},
 	currentLang: 'en',
+	preference: 'auto',
+	_languageChangeBound: false,
+
+	readPreference() {
+		try {
+			const value = localStorage.getItem('tcp_lang');
+			return value === 'en' || value === 'zh' || value === 'auto' ? value : 'auto';
+		} catch (_) { return 'auto'; }
+	},
+
+	detectLanguage() {
+		let candidates = [];
+		try { candidates = Array.isArray(navigator.languages) ? navigator.languages : []; } catch (_) {}
+		try { if (navigator.language) candidates = [...candidates, navigator.language]; } catch (_) {}
+		for (const raw of candidates) {
+			const lang = String(raw).toLowerCase().replace(/_/g, '-');
+			if (lang === 'zh' || lang.startsWith('zh-')) return 'zh';
+			if (/^[a-z]{2,3}(?:-|$)/.test(lang)) return 'en';
+		}
+		return 'en';
+	},
+
+	async applyPreference() { await this.loadLang(this.preference === 'auto' ? this.detectLanguage() : this.preference); this.updateDocumentLanguage(); this.applyToDOM(); },
+
+	updateDocumentLanguage() { document.documentElement.lang = this.currentLang === 'zh' ? 'zh-CN' : 'en'; },
 
 	async loadSource() {
 		try {
@@ -58,17 +83,21 @@ const I18N = {
 
 	async init() {
 		await this.loadSource();
-		const saved = localStorage.getItem('tcp_lang') || 'en';
-		await this.loadLang(saved);
-		document.documentElement.lang = this.currentLang === 'zh' ? 'zh-CN' : 'en';
-		this.applyToDOM();
+		this.preference = this.readPreference();
+		await this.applyPreference();
+		if (!this._languageChangeBound) {
+			this._languageChangeBound = true;
+			if (typeof window !== 'undefined') window.addEventListener('languagechange', () => {
+				if (this.preference === 'auto') this.applyPreference().then(() => document.dispatchEvent(new CustomEvent('i18n-changed')));
+			});
+		}
 	},
 
 	async switchTo(lang) {
-		localStorage.setItem('tcp_lang', lang);
-		await this.loadLang(lang);
-		document.documentElement.lang = this.currentLang === 'zh' ? 'zh-CN' : 'en';
-		this.applyToDOM();
+		const next = lang === 'en' || lang === 'zh' ? lang : 'auto';
+		this.preference = next;
+		try { localStorage.setItem('tcp_lang', next); } catch (_) {}
+		await this.applyPreference();
 		document.dispatchEvent(new CustomEvent('i18n-changed'));
 	}
 };
