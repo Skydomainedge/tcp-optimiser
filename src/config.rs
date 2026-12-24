@@ -51,6 +51,13 @@ fn build_algo_map() -> HashMap<&'static str, AlgoConfig> {
             "Westwood+ - ACK bandwidth estimation",
         ),
         (
+            "westwood_plus",
+            "fq_codel",
+            150,
+            200,
+            "Westwood+ - ACK bandwidth estimation",
+        ),
+        (
             "veno",
             "fq_codel",
             150,
@@ -97,7 +104,7 @@ fn build_algo_map() -> HashMap<&'static str, AlgoConfig> {
             "fq",
             100,
             150,
-            "DCTCP - requires ECN; may fall back to dctcp-reno",
+            "DCTCP - requires ECN; may fall back to dctcp_reno (legacy dctcp-reno)",
         ),
         ("cdg", "fq", 120, 180, "CAIA Delay Gradient - delay-based"),
         (
@@ -159,6 +166,7 @@ pub const ALL_ALGOS: &[&str] = &[
     "bbr2",
     "bbr3",
     "cubic",
+    "westwood_plus",
     "westwood",
     "veno",
     "reno",
@@ -237,8 +245,10 @@ mod tests {
             assert!(is_known_algorithm(id));
             assert!(algos().contains_key(id));
         }
-        assert!(!is_known_algorithm("westwood_plus"));
+        assert!(is_known_algorithm("westwood_plus"));
+        assert!(algos().contains_key("westwood_plus"));
         assert!(!is_known_algorithm("dctcp-reno"));
+        assert!(!is_known_algorithm("dctcp_reno"));
     }
 
     #[test]

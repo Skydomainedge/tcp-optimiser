@@ -217,7 +217,7 @@ function updateAlgoChips() {
 		chip.dataset.algo = algo;
 		chip.title = getAlgorithmDescription(algo, I18N.currentLang);
 		const label = document.createElement('span');
-		label.textContent = algo === 'westwood' ? 'Westwood+' : algo;
+		label.textContent = algo.startsWith('westwood') ? 'Westwood+' : algo;
 		chip.appendChild(label);
 		chip.setAttribute('aria-label', `${algo}: ${I18N.t(supported.has(algo) ? 'capability_supported' : 'capability_unsupported')}`);
 		if (!supported.has(algo)) {
@@ -372,7 +372,7 @@ export function updateHomeUI() {
 
 	setAnimatedText(document.getElementById('iface-type-value'), notInstalled ? "\u2014" : (enabled ? p.active_iface_type : "\u2014"));
 	setAnimatedText(document.getElementById('iface-name-value'), notInstalled ? "\u2014" : (enabled ? p.active_iface : "\u2014"));
-	setAnimatedText(document.getElementById('tcp-algo-value'), notInstalled ? "\u2014" : (enabled ? (p.active_algorithm === 'westwood' ? 'Westwood+' : p.active_algorithm) : "\u2014"));
+	setAnimatedText(document.getElementById('tcp-algo-value'), notInstalled ? "\u2014" : (enabled ? (['westwood', 'westwood_plus'].includes(p.active_algorithm) ? 'Westwood+' : p.active_algorithm) : "\u2014"));
 	setAnimatedText(document.getElementById('qdisc-value'), notInstalled ? "\u2014" : (enabled ? p.default_qdisc : "\u2014"));
 	document.querySelector('.network-panel')?.classList.toggle('is-live', enabled && !notInstalled);
 

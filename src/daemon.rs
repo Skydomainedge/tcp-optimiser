@@ -438,11 +438,22 @@ fn reset_description() {
 
 fn select_algorithm<'a>(prefix: &str, available: &'a [String]) -> &'a str {
     for known in config::ALL_ALGOS {
-        if let Some(algo) = available.iter().find(|algo| algo.as_str() == *known) {
-            if config::module_dir()
-                .join(format!("{prefix}_{known}"))
-                .exists()
-            {
+        if config::module_dir()
+            .join(format!("{prefix}_{known}"))
+            .exists()
+        {
+            if let Some(algo) = available.iter().find(|algo| algo.as_str() == *known) {
+                return algo;
+            }
+        }
+    }
+    // Exact kernel name wins; only fall back to the alternate Westwood+ ID.
+    for (saved, alternate) in [("westwood", "westwood_plus"), ("westwood_plus", "westwood")] {
+        if config::module_dir()
+            .join(format!("{prefix}_{saved}"))
+            .exists()
+        {
+            if let Some(algo) = available.iter().find(|algo| algo.as_str() == alternate) {
                 return algo;
             }
         }

@@ -28,7 +28,7 @@ TCP Optimiser 会识别当前使用的 Wi-Fi 或蜂窝网络接口，并依据�
 ### Rust 核心
 
 - 自动识别 Wi-Fi 与蜂窝网络接口并切换对应策略。
-- 支持 19 种拥塞控制算法：BBR、BBR2、BBR3、CUBIC、Westwood+（westwood）、Veno、Reno、HTCP、Vegas、YeAH、Illinois、DCTCP、CDG、BIC、HighSpeed、Hybla、NV、Scalable 和 LP。
+- 识别 20 个内核算法标识（含兼容名称，实际可用性由内核决定）：BBR、BBR2、BBR3、CUBIC、Westwood+（westwood_plus / westwood）、Veno、Reno、HTCP、Vegas、YeAH、Illinois、DCTCP、CDG、BIC、HighSpeed、Hybla、NV、Scalable 和 LP。
 - 按算法配置 qdisc、`pacing_ca`、`pacing_ss`、`initcwnd` 与 `initrwnd`。
 - 在应用 Wi-Fi 策略前检测 VoWiFi 状态。
 - 接口变化后提高检测频率，网络稳定后降低轮询频率。
