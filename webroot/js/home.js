@@ -1,7 +1,7 @@
 import { disableDeviceControl } from './settings-safety.js';
 import { execReadOnly, toast, reportProbeFailure } from './kernelsu.js';
 import I18N from './i18n.js';
-import { get_active_iface, get_active_algorithm, getInitcwndInitrwndValue, getModuleActiveState, getDefaultQdisc, getProxyStatus, getHostsStatus, getQdiscCapabilities, getRuntimeSnapshot, formatLocalDateTime, deferAfterPaint } from './common.js';
+import { updateModuleInformation, get_active_iface, get_active_algorithm, getInitcwndInitrwndValue, getModuleActiveState, getDefaultQdisc, getProxyStatus, getHostsStatus, getQdiscCapabilities, getRuntimeSnapshot, formatLocalDateTime, deferAfterPaint } from './common.js';
 import router_state from './router.js';
 import { ALL_ALGOS, getAlgorithmDescription, getQdiscDescription } from './capabilities.js';
 import { haptic, setAnimatedText } from './motion.js';
@@ -51,7 +51,7 @@ async function readCoreStatus(force) {
 	const p = router_state.homePageParams;
 	try {
 		if (!router_state.moduleInformation) {
-			p.module_status = 'NotInstalled';
+			p.module_status = 'Unknown';
 			return;
 		}
 		let snapshot;
@@ -428,6 +428,7 @@ export async function initHome() {
 		const button = event.currentTarget;
 		button.disabled = true;
 		try {
+			if (!router_state.moduleInformation) await updateModuleInformation();
 			await updateModuleStatus(true);
 			updateHomeUI();
 			haptic('selection');

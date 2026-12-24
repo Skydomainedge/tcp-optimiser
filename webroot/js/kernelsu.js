@@ -222,7 +222,7 @@ const callbackTombstones = new Map();
 const TOMBSTONE_TTL_MS = 60000;
 function leaveCallbackTombstone(name, streaming = false) {
 	const expires = Date.now() + TOMBSTONE_TTL_MS;
-	const tombstone = streaming ? { emit() {} } : Object.assign(() => {}, { emit() {} });
+	const tombstone = streaming ? { stdout: { emit() {} }, stderr: { emit() {} }, emit() {} } : Object.assign(() => {}, { emit() {} });
 	try { Object.defineProperty(window, name, { value: tombstone, configurable: true, enumerable: false, writable: false }); } catch (_) { return; }
 	callbackTombstones.set(name, expires);
 	// Lazy, bounded cleanup avoids keeping a timer alive for every completed read.
@@ -327,14 +327,24 @@ export function spawnReadOnly(command, args = [], options = {}, timeoutMs = 1500
 		};
 		const timer = setTimeout(() => { if (settled) return; settled = true; leaveCallbackTombstone(name, true); reject(Object.assign(new Error('spawn timed out (host process kill unverified)'), { errno: 'ETIMEDOUT' })); }, timeoutMs);
 		const finish = (error, result) => { if (settled) return; settled = true; clearTimeout(timer); leaveCallbackTombstone(name, true); error ? reject(error) : resolve(result); };
-		const child = { emit(event, value) {
+		// BakaSU WebViewInterface: stream data is nested, process events are not.
+		function emit(event, value) {
 			if (settled) return;
 			try {
 				if (event === 'stdout') stdout = append(stdout, value);
 				else if (event === 'stderr') stderr = append(stderr, value);
-				else if (event === 'exit') { const code = Number(value); finish(code === 0 ? null : Object.assign(new Error(`spawn failed (${code})`), { errno: code, stderr }), { errno: code, stdout, stderr }); }
+				else if (event === 'exit' || event === 'error') {
+					const raw = event === 'error' ? value?.exitCode : value;
+					const code = typeof raw === 'number' || (typeof raw === 'string' && /^-?\d+$/.test(raw)) ? Number(raw) : NaN;
+					if (event === 'exit' && code === 0) finish(null, { errno: code, stdout, stderr });
+					else finish(Object.assign(new Error('spawn failed'), {
+						errno: Number.isInteger(code) ? code : null, stderr: stderrSummary(stderr || value?.message),
+					}));
+				}
 			} catch (error) { finish(error); }
-		} };
+		}
+		const stream = channel => ({ emit(type, data) { if (type === 'data') emit(channel, data); } });
+		const child = { stdout: stream('stdout'), stderr: stream('stderr'), emit };
 		try {
 			Object.defineProperty(window, name, { value: child, configurable: true, enumerable: false, writable: false });
 			bridge.spawn(command, JSON.stringify(args), JSON.stringify(options), name);
