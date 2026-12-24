@@ -16,8 +16,8 @@ async function run(raw, { throws = false, shellFails = false, bridge = true } = 
 	const toasts = [];
 	const context = {
 		isBridgeAvailable: () => bridge,
-		moduleInfo: () => { if (throws) throw new TypeError('moduleInfo is not a function'); return raw; },
-		exec: async command => {
+		moduleInfo: () => { throw new Error('Synchronous metadata must never be called'); },
+		execReadOnly: async command => {
 			assert.equal(command, 'cat /data/adb/modules/tcp_optimiser/module.prop');
 			reads++;
 			if (shellFails) throw new Error('permission denied');
@@ -52,9 +52,9 @@ for (const [name, value, options] of [
 	});
 }
 for (const value of [{ version: '3.0.0', versionCode: 30 }, '{"version":"3.0.0","versionCode":30}']) {
-	test(`preserves valid ${typeof value} metadata`, async () => {
+	test(`uses async module.prop even with valid ${typeof value} metadata`, async () => {
 		const result = await run(value);
-		assert.equal(result.reads, 0);
+		assert.equal(result.reads, 1);
 		assert.equal(result.info.version, '3.0.0');
 	});
 }

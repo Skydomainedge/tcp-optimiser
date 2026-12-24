@@ -7,7 +7,16 @@ const mockKsu = {
 	},
 	spawn(command, args, options, callbackName) {
 		const child = window[callbackName];
-		if (child) setTimeout(() => child.emit('exit', 0), 10);
+		if (child) setTimeout(() => {
+			const script = JSON.parse(args || '[]');
+			const result = mockExec(script.join(' ') || command);
+			for (const stream of ['stdout', 'stderr']) {
+				const lines = result[stream].split('\n');
+				if (lines.at(-1) === '') lines.pop();
+				for (const line of lines) child.emit(stream, line);
+			}
+			child.emit('exit', result.errno);
+		}, 10);
 	},
 	fullScreen(isFullScreen) {},
 	toast(message) {
@@ -55,6 +64,7 @@ let mockLastRepair = null;
 
 function mockExec(cmd) {
 	// Simulate realistic return values for preview
+	if (cmd.includes('module.prop')) return { errno: 0, stdout: 'id=tcp_optimiser\nversion=3.0.0\nversionCode=30\ndescription=TCP Optimiser preview\n', stderr: '' };
 	if (cmd.includes('runtime-policy-repair')) {
 		mockLastRepair = { timestamp_epoch: Math.floor(Date.now() / 1000), success: true, reason: 'manual', errors: [] };
 		return { errno: 0, stdout: JSON.stringify(mockLastRepair), stderr: '' };
@@ -208,7 +218,21 @@ function mockExec(cmd) {
 }
 
 let callbackCounter = 0;
-
+const callbackTombstones = new Map();
+const TOMBSTONE_TTL_MS = 60000;
+function leaveCallbackTombstone(name, streaming = false) {
+	const expires = Date.now() + TOMBSTONE_TTL_MS;
+	const tombstone = streaming ? { emit() {} } : Object.assign(() => {}, { emit() {} });
+	try { Object.defineProperty(window, name, { value: tombstone, configurable: true, enumerable: false, writable: false }); } catch (_) { return; }
+	callbackTombstones.set(name, expires);
+	// Lazy, bounded cleanup avoids keeping a timer alive for every completed read.
+	for (const [key, deadline] of callbackTombstones) {
+		if (deadline <= Date.now() || callbackTombstones.size > 128) {
+			callbackTombstones.delete(key);
+			try { delete window[key]; } catch (_) {}
+		}
+	}
+}
 function callbackName() {
 	return `tcp_exec_${Date.now()}_${callbackCounter++}`;
 }
@@ -249,7 +273,7 @@ export function exec(command, options = {}) {
 		let settled = false;
 		const cleanup = () => {
 			clearTimeout(timer);
-			delete window[name];
+			leaveCallbackTombstone(name);
 		};
 		const fail = (errno, stderr) => {
 			const error = new Error(`Command failed (${errno ?? 'bridge'}): ${stderrSummary(stderr)}`);
@@ -289,11 +313,53 @@ export function exec(command, options = {}) {
 	});
 }
 
+export function spawnReadOnly(command, args = [], options = {}, timeoutMs = 15000) {
+	if (typeof bridge.spawn !== 'function') return Promise.reject(Object.assign(new Error('spawn bridge unavailable'), { errno: 'ENOSYS' }));
+	return new Promise((resolve, reject) => {
+		const name = `tcp_spawn_${Date.now()}_${callbackCounter++}`;
+		let stdout = '', stderr = '', settled = false;
+		const limit = 1024 * 1024;
+		const append = (current, value) => {
+			// rn/vz2 emit one readLine() result per callback (terminator removed).
+			const chunk = String(value ?? '') + '\n';
+			if (current.length + chunk.length > limit) throw Object.assign(new Error('spawn output limit exceeded'), { errno: 'EOVERFLOW' });
+			return current + chunk;
+		};
+		const timer = setTimeout(() => { if (settled) return; settled = true; leaveCallbackTombstone(name, true); reject(Object.assign(new Error('spawn timed out (host process kill unverified)'), { errno: 'ETIMEDOUT' })); }, timeoutMs);
+		const finish = (error, result) => { if (settled) return; settled = true; clearTimeout(timer); leaveCallbackTombstone(name, true); error ? reject(error) : resolve(result); };
+		const child = { emit(event, value) {
+			if (settled) return;
+			try {
+				if (event === 'stdout') stdout = append(stdout, value);
+				else if (event === 'stderr') stderr = append(stderr, value);
+				else if (event === 'exit') { const code = Number(value); finish(code === 0 ? null : Object.assign(new Error(`spawn failed (${code})`), { errno: code, stderr }), { errno: code, stdout, stderr }); }
+			} catch (error) { finish(error); }
+		} };
+		try {
+			Object.defineProperty(window, name, { value: child, configurable: true, enumerable: false, writable: false });
+			bridge.spawn(command, JSON.stringify(args), JSON.stringify(options), name);
+		} catch (error) { finish(error); }
+	});
+}
+
 export function toast(message) {
 	window._debug?.log('toast', message);
 	bridge.toast(message);
 }
 export function moduleInfo() { return bridge.moduleInfo(); }
+
+// Read-only commands use the streaming spawn ABI. The inspected local backend
+// dispatches work asynchronously, but host setup and other backends may block.
+// JS deadline bounds result waiting, not process lifetime; shell timeout is best
+// effort and depends on host tools/process-tree semantics. Never fall back to exec.
+export async function execReadOnly(command, timeoutMs = 10000) {
+	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new TypeError('Invalid read timeout');
+	const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+	const script = `if command -v timeout >/dev/null 2>&1; then timeout ${seconds}s sh -c ${shellQuote(command)}; else sh -c ${shellQuote(command)}; fi`;
+	// Host spawn joins command and arguments into a shell command; quote the
+	// complete outer script once, rather than handing it an unquoted -c body.
+	return spawnReadOnly('sh', ['-c', shellQuote(script)], {}, timeoutMs + 1000);
+}
 export function isBridgeAvailable() { return bridge !== unavailableKsu; }
 
 window._ksuExec = exec;

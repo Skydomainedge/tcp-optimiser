@@ -1,6 +1,7 @@
-import { exec, toast, reportProbeFailure } from './kernelsu.js';
+import { disableDeviceControl } from './settings-safety.js';
+import { execReadOnly, toast, reportProbeFailure } from './kernelsu.js';
 import I18N from './i18n.js';
-import { get_active_iface, get_active_algorithm, getInitcwndInitrwndValue, getModuleActiveState, getDefaultQdisc, getProxyStatus, getHostsStatus, getQdiscCapabilities, getRuntimeSnapshot, repairRuntimePolicy, formatLocalDateTime, deferAfterPaint } from './common.js';
+import { get_active_iface, get_active_algorithm, getInitcwndInitrwndValue, getModuleActiveState, getDefaultQdisc, getProxyStatus, getHostsStatus, getQdiscCapabilities, getRuntimeSnapshot, formatLocalDateTime, deferAfterPaint } from './common.js';
 import router_state from './router.js';
 import { ALL_ALGOS, getAlgorithmDescription, getQdiscDescription } from './capabilities.js';
 import { haptic, setAnimatedText } from './motion.js';
@@ -139,7 +140,7 @@ function renderVerification() {
 		lastRepair.textContent = I18N.t('verification_requires_core');
 		return;
 	}
-	if (repairButton) repairButton.disabled = router_state.homePageParams.module_status !== 'Enabled';
+	disableDeviceControl(repairButton);
 
 	const summary = snapshot.summary;
 	count.textContent = summary.drifted > 0
@@ -434,25 +435,7 @@ export async function initHome() {
 			button.disabled = false;
 		}
 	});
-	document.getElementById('verification-repair-btn')?.addEventListener('click', async event => {
-		const button = event.currentTarget;
-		button.disabled = true;
-		try {
-			const record = await repairRuntimePolicy();
-			await updateModuleStatus(true);
-			updateHomeUI();
-			toast(I18N.t(record.success ? 'verification_repair_success' : 'verification_repair_failed', {
-				count: record.errors.length,
-			}));
-			haptic(record.success ? 'success' : 'error');
-		} catch (error) {
-			console.error('Policy repair failed:', error);
-			toast(I18N.t('verification_repair_error'));
-			haptic('error');
-		} finally {
-			button.disabled = false;
-		}
-	});
+	disableDeviceControl(document.getElementById('verification-repair-btn'));
 
 	// Status cards are directly tappable and keyboard accessible.
 	['iface-type', 'iface-name', 'tcp-algo', 'qdisc', 'proxy', 'hosts'].forEach(id => {
@@ -464,7 +447,7 @@ export async function initHome() {
 		const openDetail = async () => {
 			if (id === 'hosts') {
 				try {
-					const { stdout } = await exec('cat /etc/hosts 2>/dev/null | head -50');
+					const { stdout } = await execReadOnly('cat /etc/hosts 2>/dev/null | head -50');
 					const content = stdout.trim() || '(empty)';
 					showDetail(I18N.t('home_hosts'), `<pre style="font-size:0.75rem;max-height:240px;overflow:auto;white-space:pre-wrap;font-family:monospace">${escapeHtml(content)}</pre>`);
 				} catch (e) {

@@ -1,8 +1,7 @@
 import I18N from './i18n.js';
 import router_state from './router.js';
 import {
-	getTCPStatCounters, getIfaceBytes, getSockStat, getTCPConnsCount,
-	getDNSServers, getSSInfo, getRuntimeSnapshot,
+	getRuntimeSnapshot,
 } from './common.js';
 
 // History buffers: 60 points × 5s = 5 minutes
@@ -16,7 +15,9 @@ let _history = {
 };
 let _prevBytes = null;
 let _prevTime = 0;
-let _sampling = false;
+let _sampling = null;
+let _failures = 0;
+let _retryAfter = 0;
 let _warmupTimer = null;
 
 function pushHistory(arr, v) {
@@ -168,12 +169,8 @@ async function sampleStats() {
 			count: snapshot.conn_info.samples,
 		} : null;
 	} catch (error) {
-		console.warn('Unified stats snapshot unavailable, using compatibility probes:', error);
-		[tcp, iface, sock, conns, dns, ssInfo] = await Promise.all([
-			getTCPStatCounters(),
-			activeIface && !/^(unknown|none|error)$/i.test(activeIface) ? getIfaceBytes(activeIface) : Promise.resolve(null),
-			getSockStat(), getTCPConnsCount(), getDNSServers(), getSSInfo(),
-		]);
+		// Do not amplify a failed unified snapshot into six more shell processes.
+		throw error;
 	}
 
 	const now = Date.now();
@@ -217,22 +214,39 @@ async function sampleStats() {
 	};
 }
 
-export async function updateStats() {
-	if (_sampling) return;
-	_sampling = true;
-	try {
-		await sampleStats();
-		updateStatsUI();
-		if (_prevBytes && _history.tputRx.length === 0 && !_warmupTimer && router_state.current_active_page === 'stats') {
-			_warmupTimer = setTimeout(() => {
-				_warmupTimer = null;
-				if (router_state.current_active_page === 'stats') void updateStats();
-			}, 1200);
+export function updateStats() {
+	if (document.visibilityState !== 'visible') return Promise.resolve();
+	if (_sampling) return _sampling;
+	if (Date.now() < _retryAfter) return Promise.resolve();
+	_sampling = (async () => {
+		try {
+			await sampleStats();
+			_failures = 0;
+			_retryAfter = 0;
+			if (document.visibilityState !== 'visible') return;
+			updateStatsUI();
+			if (_prevBytes && _history.tputRx.length === 0 && !_warmupTimer && router_state.current_active_page === 'stats') {
+				_warmupTimer = setTimeout(() => {
+					_warmupTimer = null;
+					if (document.visibilityState === 'visible' && router_state.current_active_page === 'stats') void updateStats();
+				}, 1200);
+			}
+		} catch (error) {
+			_retryAfter = Date.now() + Math.min(60000, 5000 * 2 ** Math.min(_failures++, 4));
+			console.warn('Stats snapshot unavailable; retry delayed:', error);
+		} finally {
+			_sampling = null;
 		}
-	} finally {
-		_sampling = false;
-	}
+	})();
+	return _sampling;
 }
+
+document.addEventListener('visibilitychange', () => {
+	if (document.visibilityState !== 'visible') {
+		clearTimeout(_warmupTimer);
+		_warmupTimer = null;
+	}
+});
 
 export function initStatsUI() {
 	updateStatsUI();

@@ -1,4 +1,4 @@
-import { exec } from './kernelsu.js';
+import { execReadOnly } from './kernelsu.js';
 import I18N from './i18n.js';
 
 const DYNAMIC_COLOR_RESOURCES = [
@@ -90,7 +90,7 @@ async function readSystemPalette() {
 	const command = `# dynamic-color-palette-probe
 sdk=$(getprop ro.build.version.sdk 2>/dev/null); case "$sdk" in ''|*[!0-9]*) exit 1 ;; esac; [ "$sdk" -ge 31 ] || exit 1; user=$(am get-current-user 2>/dev/null); case "$user" in ''|*[!0-9]*) user=0 ;; esac; for name in ${names}; do value=$(cmd overlay lookup --user "$user" android "android:color/$name" 2>/dev/null) || exit 1; printf '%s=%s\n' "$name" "$value"; done`;
 	try {
-		const { stdout } = await exec(command);
+		const { stdout } = await execReadOnly(command);
 		return parsePalette(stdout);
 	} catch (error) {
 		console.warn('Android dynamic palette unavailable; using fallback colors.');

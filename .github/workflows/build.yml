@@ -70,7 +70,7 @@ jobs:
         run: |
           find webroot/js -name '*.js' -print0 | xargs -0 -n1 node --check
           node scripts/validate-webui.mjs
-          node --test scripts/test-module-information.mjs scripts/test-webui-hardening.mjs scripts/test-i18n-auto.mjs
+          node --test scripts/test-*.mjs
           node scripts/validate-release.mjs
 
       - name: Validate module scripts

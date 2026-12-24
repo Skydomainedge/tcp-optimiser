@@ -1,4 +1,4 @@
-import { exec, toast, shellQuote } from './kernelsu.js';
+import { exec, execReadOnly, toast, shellQuote } from './kernelsu.js';
 import I18N from './i18n.js';
 import { formatLocalDateTime } from './common.js';
 import router_state from './router.js';
@@ -24,7 +24,7 @@ export async function addLog(message) {
 
 export async function read_log_file() {
 	try {
-		const { stdout: logs } = await exec(`cat ${shellQuote(`${router_state.moduleInformation.moduleDir}/service.log`)}`);
+		const { stdout: logs } = await execReadOnly(`cat ${shellQuote(`${router_state.moduleInformation.moduleDir}/service.log`)}`);
 		router_state.logsList = logs.trim().split('\n').filter(line => line.length > 0);
 	} catch (error) {
 		console.error('Error reading log file:', error);
