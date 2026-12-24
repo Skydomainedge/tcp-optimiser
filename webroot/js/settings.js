@@ -200,7 +200,7 @@ export async function initSettings() {
 	initThemeSettings();
 
 	// Language selector
-	const savedLang = localStorage.getItem('tcp_lang') || 'en';
+	const savedLang = I18N.preference || 'auto';
 	document.querySelectorAll('.lang-btn').forEach(btn => {
 		btn.classList.toggle('selected', btn.dataset.lang === savedLang);
 		btn.addEventListener('click', async () => {

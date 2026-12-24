@@ -293,5 +293,6 @@
   "debug_desc": "在调试面板显示 WebUI 命令和控制台事件，守护进程事件也会写入 debug.log；启用时显示快捷按钮。",
   "debug_on": "调试模式已启用",
   "debug_off": "调试模式已关闭"
-
+,
+  "lang_auto": "跟随系统"
 }
