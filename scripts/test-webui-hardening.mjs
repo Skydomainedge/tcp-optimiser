@@ -291,3 +291,31 @@ test('router cancels hidden timer, gates entry and resumes without overlapping i
   document.visibilityState = 'visible'; visibility(); visibility(); assert.equal(timers.size, 0);
   release(); await running; assert.equal(timers.size, 1);
 });
+
+// Baka-SU/BakaSU 4ccbfff, WebViewInterface.kt:104-130
+ test('BakaSU nested streams feed real module.prop parser and allow late data', async () => {
+  let name;
+  const h = spawnHarness((w, cmd, args, opts, cb) => {
+    name = cb;
+    for (const line of ['id=tcp_optimiser', 'version=3.0.0', 'versionCode=30']) w[cb].stdout.emit('data',line);
+    w[cb].stderr.emit('data','warning');
+    w[cb].emit('exit',0);
+  });
+  const code = source('common.js');
+  vm.runInContext(code.slice(code.indexOf('async function readModuleProp'),code.indexOf('export async function updateModuleInformation')),h.c);
+  const info = await h.c.readModuleProp();
+  assert.equal(info.id,'tcp_optimiser'); assert.equal(info.version,'3.0.0');
+  h.window[name].stdout.emit('data','late'); h.window[name].stderr.emit('data','late');
+});
+
+test('BakaSU nonzero exit followed by error rejects once and redacts stderr', async () => {
+  let name;
+  const h = spawnHarness((w,c,a,o,n) => { name=n; w[n].stderr.emit('data','private-value'); w[n].emit('exit',7); });
+  await assert.rejects(h.c.execReadOnly('false'), e => e.errno===7 && !e.stderr.includes('private-value'));
+  h.window[name].emit('error',{exitCode:7}); assert.equal(h.timers.size,0);
+});
+
+test('BakaSU standalone error terminates the pending read', async () => {
+  const h=spawnHarness((w,c,a,o,n)=>w[n].emit('error',{exitCode:2}));
+  await assert.rejects(h.c.execReadOnly('false'), e=>e.errno===2);
+});

@@ -181,7 +181,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 		await updateModuleStatus();
 		lastStatusUpdate = Date.now();
 	} else {
-		router_state.homePageParams.module_status = 'NotInstalled';
+		router_state.homePageParams.module_status = 'Unknown';
+		updateHomeUI();
 	}
 
 	await updateUI();
