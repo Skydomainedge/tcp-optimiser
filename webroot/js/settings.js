@@ -96,7 +96,7 @@ function buildAlgoChips(containerId, selectedAlgo, onClick) {
 		chip.title = `${algorithmDescription} · ${capabilityLabel}`;
 		chip.setAttribute('aria-label', `${algo}: ${capabilityLabel}. ${algorithmDescription}`);
 		const label = document.createElement('span');
-		label.textContent = algo;
+		label.textContent = algo === 'westwood' ? 'Westwood+' : algo;
 		chip.appendChild(label);
 		if (!supported.has(algo)) {
 			chip.classList.add('unsupported');

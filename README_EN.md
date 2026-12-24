@@ -30,7 +30,7 @@ TCP Optimiser detects the active Wi-Fi or cellular interface and applies a kerne
 ### Rust core
 
 - Detects Wi-Fi and cellular interfaces and switches policies automatically.
-- Supports 19 congestion-control algorithms: BBR, BBR2, BBR3, CUBIC, Westwood, Westwood+, Reno, HTCP, Vegas, YeAH, Illinois, DCTCP, CDG, BIC, HighSpeed, Hybla, NV, Scalable and LP.
+- Supports 19 congestion-control algorithms: BBR, BBR2, BBR3, CUBIC, Westwood+ (westwood), Veno, Reno, HTCP, Vegas, YeAH, Illinois, DCTCP, CDG, BIC, HighSpeed, Hybla, NV, Scalable and LP.
 - Applies per-algorithm qdisc, `pacing_ca`, `pacing_ss`, `initcwnd` and `initrwnd` settings.
 - Detects VoWiFi state before applying Wi-Fi policy.
 - Uses adaptive polling: faster after an interface change and slower while stable.
@@ -74,7 +74,7 @@ The module requires a kernel that exposes `/proc/sys/net/ipv4/tcp_available_cong
 | Balanced | CUBIC | CUBIC | fq_codel | 150/200 | General use |
 | Gaming | BBR | BBR | fq | 200/300 | Low latency |
 | Streaming | BBR | CUBIC | fq_codel | 180/250 | Sustained throughput |
-| Battery Saver | Vegas | Westwood | fq_codel | 120/180 | Lower background activity |
+| Battery Saver | Vegas | Westwood+ | fq_codel | 120/180 | Lower background activity |
 | High-Speed | BBR3 | BBR3 | fq | 220/320 | Maximum throughput on supported kernels |
 
 ## Build and release integrity

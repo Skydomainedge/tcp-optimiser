@@ -48,14 +48,14 @@ fn build_algo_map() -> HashMap<&'static str, AlgoConfig> {
             "fq_codel",
             150,
             200,
-            "Bandwidth estimation - good for wireless",
+            "Westwood+ - ACK bandwidth estimation",
         ),
         (
-            "westwood_plus",
+            "veno",
             "fq_codel",
             150,
             200,
-            "Westwood+ - improved wireless variant",
+            "Veno - estimates congestion to interpret packet loss",
         ),
         (
             "reno",
@@ -97,7 +97,7 @@ fn build_algo_map() -> HashMap<&'static str, AlgoConfig> {
             "fq",
             100,
             150,
-            "Data Center TCP - low queuing delay",
+            "DCTCP - requires ECN; may fall back to dctcp-reno",
         ),
         ("cdg", "fq", 120, 180, "CAIA Delay Gradient - delay-based"),
         (
@@ -160,7 +160,7 @@ pub const ALL_ALGOS: &[&str] = &[
     "bbr3",
     "cubic",
     "westwood",
-    "westwood_plus",
+    "veno",
     "reno",
     "htcp",
     "vegas",
@@ -228,6 +228,17 @@ mod tests {
         assert_eq!(unknown.qdisc, cubic.qdisc);
         assert_eq!(unknown.pacing_ca, cubic.pacing_ca);
         assert_eq!(unknown.pacing_ss, cubic.pacing_ss);
+    }
+
+    #[test]
+    fn full_kernel_profiles_have_explicit_settings() {
+        let full = "reno bbr bic cdg cubic dctcp westwood highspeed hybla htcp vegas nv veno scalable lp yeah illinois";
+        for id in full.split_whitespace() {
+            assert!(is_known_algorithm(id));
+            assert!(algos().contains_key(id));
+        }
+        assert!(!is_known_algorithm("westwood_plus"));
+        assert!(!is_known_algorithm("dctcp-reno"));
     }
 
     #[test]
