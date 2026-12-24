@@ -6,6 +6,12 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      prerelease:
+        description: 'Publish a signed testing build as a GitHub prerelease (never Latest)'
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -19,8 +25,25 @@ env:
   ANDROID_NDK_VERSION: 28.2.13676358
 
 jobs:
+  preflight:
+    name: Check prerelease prerequisites
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require an existing module signing key
+        if: github.event_name == 'workflow_dispatch' && inputs.prerelease
+        env:
+          MODULE_SIGNING_KEY: ${{ secrets.MODULE_SIGNING_KEY }}
+        shell: bash
+        run: |
+          if [ -z "$MODULE_SIGNING_KEY" ]; then
+            echo '::error::Configure MODULE_SIGNING_KEY matching keys/module-signing-public.pem before publishing. Do not disable signature verification.'
+            exit 1
+          fi
+          case "$GITHUB_REF" in refs/heads/*) ;; *) echo '::error::Dispatch prereleases from a branch, not a release tag'; exit 1 ;; esac
+
   validate:
     name: Validate source
+    needs: preflight
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -136,6 +159,7 @@ jobs:
       version: ${{ steps.metadata.outputs.version }}
       zip_name: ${{ steps.metadata.outputs.zip_name }}
       artifact_name: ${{ steps.metadata.outputs.artifact_name }}
+      prerelease_tag: ${{ steps.metadata.outputs.prerelease_tag }}
     steps:
       - uses: actions/checkout@v7
 
@@ -148,11 +172,17 @@ jobs:
       - id: metadata
         name: Resolve package metadata
         shell: bash
+        env:
+          IS_PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease }}
         run: |
           version=$(sed -n 's/^version=//p' module.prop | head -n1)
           test -n "$version"
+          tag="v${version}-pre.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          suffix=""
+          if [ "$IS_PRERELEASE" = true ]; then suffix="-pre.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"; fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "zip_name=TCP_Optimiser_RS-v$version.zip" >> "$GITHUB_OUTPUT"
+          echo "prerelease_tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "zip_name=TCP_Optimiser_RS-v${version}${suffix}.zip" >> "$GITHUB_OUTPUT"
           echo "artifact_name=TCP_Optimiser_RS-v$version-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
 
       - name: Build reproducible module ZIP
@@ -182,7 +212,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     needs: package
     runs-on: ubuntu-latest
     permissions:
@@ -212,3 +242,40 @@ jobs:
               "dist/$ZIP_NAME" "dist/$ZIP_NAME.sha256" \
               --verify-tag --generate-notes --title "TCP Optimiser $GITHUB_REF_NAME"
           fi
+
+  prerelease:
+    name: Publish testing prerelease
+    if: github.event_name == 'workflow_dispatch' && inputs.prerelease
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.package.outputs.artifact_name }}
+          path: dist
+      - name: Verify archive checksum
+        env:
+          ZIP_NAME: ${{ needs.package.outputs.zip_name }}
+        run: |
+          cd dist
+          sha256sum -c "$ZIP_NAME.sha256"
+      - name: Publish without replacing an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.package.outputs.prerelease_tag }}
+          ZIP_NAME: ${{ needs.package.outputs.zip_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo '::error::Release already exists; refusing to overwrite'
+            exit 1
+          fi
+          printf 'Testing build from commit `%s`.\n\nRun: %s/%s/actions/runs/%s\n\nNot a stable release. Module versionCode and stable update feed remain unchanged. Back up your settings before testing.\n' \
+            "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > notes.md
+          gh release create "$TAG" "dist/$ZIP_NAME" "dist/$ZIP_NAME.sha256" \
+            --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "TCP Optimiser $TAG (testing)" --notes-file notes.md
