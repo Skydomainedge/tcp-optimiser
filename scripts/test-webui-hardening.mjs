@@ -130,11 +130,13 @@ test('qdisc shell trusts explicit builtin config and active evidence, never NET_
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qdisc-test-'));
   try {
     fs.writeFileSync(path.join(dir, 'config'), 'fixture');
-    const script = `cat() { printf 'pfifo\\n'; }\ntc() { printf 'qdisc pfifo_fast 0: dev wlan0 root\\n'; }\nzcat() { printf 'CONFIG_NET_SCHED=y\\nCONFIG_NET_SCH_FQ=y\\nCONFIG_NET_SCH_CAKE=m\\n'; }\n${command.replaceAll('/proc/config.gz', path.join(dir, 'config')).replaceAll('/sys/module/', `${dir}/modules/`)}`;
+    const script = `cat() { printf 'pfifo\\n'; }\ntc() { printf 'qdisc pfifo_fast 0: dev wlan0 root\\n'; }\nprintf() { /usr/bin/printf "$@"; }\nzcat() { awk 'BEGIN{for(i=0;i<16000;i++)print "CONFIG_OTHER_" i "=y"}'; printf 'CONFIG_NET_SCH_CODEL=y\\nCONFIG_NET_SCHED=y\\nCONFIG_NET_SCH_FQ=y\\nCONFIG_NET_SCH_CAKE=m\\n'; }\n${command.replaceAll('/proc/config.gz', path.join(dir, 'config')).replaceAll('/sys/module/', `${dir}/modules/`)}`;
     const run = spawnSync('sh', ['-c', script], { encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
     const states = Object.fromEntries(run.stdout.trim().split('\n').map(line => line.split(':')));
     assert.equal(states.fq, 'supported');
+    assert.equal(states.codel, 'supported');
+    assert.equal(run.stderr, '');
     assert.equal(states.pfifo, 'supported');
     assert.equal(states.pfifo_fast, 'supported');
     assert.equal(states.pfifo_head_drop, 'unknown');

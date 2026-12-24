@@ -420,9 +420,16 @@ async function readQdiscCapabilities() {
 		// availability; =m without a loaded module remains unknown.
 		const { stdout } = await execReadOnly(`# qdisc-capability-read-only
 current=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null)
-queues=$(tc qdisc show 2>/dev/null | awk '$1=="qdisc"{print $2}')
+queues=$(tc qdisc show 2>/dev/null | awk '$1=="qdisc" && !seen[$2]++ {print $2}')
+# Android sh may use external printf. Never put the entire kernel config in argv.
 config=
-if [ -r /proc/config.gz ] && command -v zcat >/dev/null 2>&1; then config=$(zcat /proc/config.gz 2>/dev/null); fi
+if [ -r /proc/config.gz ]; then
+ config=$({
+  if command -v zcat >/dev/null 2>&1; then zcat /proc/config.gz
+  elif command -v gzip >/dev/null 2>&1; then gzip -dc /proc/config.gz
+  fi
+ } 2>/dev/null | grep -E '^CONFIG_NET_SCH_(FQ|FQ_CODEL|CODEL|CAKE|FQ_PIE|PIE)=y$' | sort -u)
+fi
 for q in ${names}; do
  state=unknown
  case "$q" in
