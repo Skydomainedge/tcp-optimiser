@@ -1,0 +1,28 @@
+import { runVerifiedWrite, confirmWrite, writeStatus } from './state.js';
+
+export const ADVANCED_POLICY = Object.freeze([
+  ['tcp_keepalive_time',10,7200,'net/ipv4'],['tcp_keepalive_intvl',1,300,'net/ipv4'],['tcp_keepalive_probes',1,30,'net/ipv4'],['tcp_fin_timeout',5,120,'net/ipv4'],['tcp_syn_retries',1,10,'net/ipv4'],['tcp_synack_retries',1,10,'net/ipv4'],['tcp_retries2',3,20,'net/ipv4'],
+  ['rmem_max',65536,134217728,'net/core'],['wmem_max',65536,134217728,'net/core'],['optmem_max',10240,4194304,'net/core'],['tcp_notsent_lowat',0,4294967295,'net/ipv4'],['somaxconn',128,65535,'net/core'],['netdev_max_backlog',256,65535,'net/core'],['tcp_max_syn_backlog',128,65535,'net/ipv4'],['netdev_budget',64,4096,'net/core'],['netdev_budget_usecs',500,50000,'net/core'],
+  ['tcp_mtu_probing',0,2,'net/ipv4'],['tcp_sack',0,1,'net/ipv4'],['tcp_dsack',0,1,'net/ipv4'],['tcp_no_metrics_save',0,1,'net/ipv4'],['tcp_slow_start_after_idle',0,1,'net/ipv4'],['tcp_ecn',0,2,'net/ipv4'],['tcp_fastopen',0,3,'net/ipv4'],['tcp_tw_reuse',0,2,'net/ipv4'],['tcp_autocorking',0,1,'net/ipv4'],['tcp_early_retrans',0,4,'net/ipv4'],['tcp_thin_linear_timeouts',0,1,'net/ipv4'],['tcp_thin_dupack',0,1,'net/ipv4'],['tcp_rto_max_ms',1000,120000,'net/ipv4'],
+  ['tcp_plb_enabled',0,1,'net/ipv4'],['tcp_plb_idle_rehash_rounds',0,31,'net/ipv4'],['tcp_plb_rehash_rounds',0,31,'net/ipv4'],['tcp_plb_suspend_rto_sec',0,255,'net/ipv4'],['tcp_plb_cong_thresh',0,256,'net/ipv4'],['busy_poll',0,100000,'net/core'],['busy_read',0,100000,'net/core'],['nf_conntrack_max',1024,1048576,'net/netfilter'],['nf_conntrack_tcp_timeout_established',60,432000,'net/netfilter'],['nf_conntrack_tcp_timeout_time_wait',1,600,'net/netfilter'],
+].map(([key,min,max,dir])=>Object.freeze({key,min,max,path:`/proc/sys/${dir}/${key}`})));
+const byKey=new Map(ADVANCED_POLICY.map(x=>[x.key,x]));
+const q=s=>`'${String(s).replaceAll("'","'\\''")}'`;
+export function parseObserved(text){const out=new Map();for(const line of String(text).split(/\r?\n/)){const i=line.indexOf('=');if(i>0){const k=line.slice(0,i),v=line.slice(i+1).trim();if(byKey.has(k)&&/^\d+$/.test(v)&&Number(v)<=4294967295)out.set(k,v)}}return out}
+export function makeDiff(observed,proposed){const diff=[];for(const [key,value] of Object.entries(proposed||{})){const item=byKey.get(key);if(!item)throw Error(`Unsupported key: ${key}`);if(!/^\d+$/.test(String(value)))throw Error(`Invalid value: ${key}`);const n=Number(value);if(!Number.isSafeInteger(n)||n<item.min||n>item.max)throw Error(`Invalid value: ${key}`);if(!observed.has(key))throw Error(`Unobserved key: ${key}`);if(observed.get(key)!==String(n))diff.push({key,before:observed.get(key),after:String(n)})}return diff}
+export function createAdvancedPolicy({execReadOnly,execWrite,moduleDir,confirmDiff}){
+ if(typeof execReadOnly!=='function'||typeof execWrite!=='function'||typeof moduleDir!=='string'||typeof confirmDiff!=='function')throw Error('Missing advanced policy dependency');
+ const name='advanced-policy-config';let observed=new Map();
+ async function readFile(){const file=`${moduleDir}/advanced.conf`;const {stdout}=await execReadOnly(`if [ -L ${q(file)} ]; then exit 3; elif [ -f ${q(file)} ]; then cat ${q(file)}; elif [ -e ${q(file)} ]; then exit 4; else printf '__ABSENT__\\n'; fi`);return stdout}
+ async function probe(){const {stdout}=await execReadOnly(ADVANCED_POLICY.map(x=>`if [ -r ${q(x.path)} ]; then v=$(cat ${q(x.path)} 2>/dev/null) || v=; case "$v" in ''|*[!0-9]*) printf '%s=__UNAVAILABLE__\\n' ${q(x.key)};; *) printf '%s=%s\\n' ${q(x.key)} "$v";; esac; else printf '%s=__UNSUPPORTED__\\n' ${q(x.key)}; fi`).join('\n'));observed=parseObserved(stdout);return new Map(observed)}
+ async function save(proposed){if(writeStatus(name)==='unknown')return confirm();const diff=makeDiff(observed,proposed);if(!diff.length)return false;if(!await confirmDiff(diff))return false;
+  const file=`${moduleDir}/advanced.conf`, edits=Object.fromEntries(diff.map(x=>[x.key,x.after]));
+  const script=`set -eu\nconf=${q(file)}\ndir=${q(moduleDir)}\n[ -d "$dir" ] && [ ! -L "$dir" ] || exit 20\nif [ -L "$conf" ] || { [ -e "$conf" ] && [ ! -f "$conf" ]; }; then exit 21; fi\ntmp=$(mktemp "$dir/.advanced.conf.eta.XXXXXX")\ntrap 'rm -f "$tmp"' EXIT HUP INT TERM\nif [ -f "$conf" ]; then awk -F= -v keys=${q(diff.map(x=>x.key).join('|'))} 'BEGIN{n=split(keys,a,"|");for(i=1;i<=n;i++)skip[a[i]]=1} !($1 in skip)' "$conf" > "$tmp"; fi\nprintf '%s\\n' ${q(diff.map(x=>`${x.key}=${x.after}`).join('\n'))} >> "$tmp"\nchmod --reference="$conf" "$tmp" 2>/dev/null || chmod 0644 "$tmp"\nmv -f "$tmp" "$conf"\ntrap - EXIT HUP INT TERM\n`;
+  const ok=await runVerifiedWrite(name,edits,{validate:async()=>{const raw=await readFile();if(raw!=='__ABSENT__\n'){const existing=new Set(raw.split(/\r?\n/).map(x=>x.split('=',1)[0]));for(const k of Object.keys(edits))if(existing.has(k)&&!byKey.has(k))throw Error('Unexpected config collision')}},dispatch:()=>execWrite(script),readAndMatch:async expected=>{const raw=await readFile();if(raw==='__ABSENT__\n')return false;const lines=raw.split(/\r?\n/);return Object.entries(expected).every(([k,v])=>lines.filter(x=>x.startsWith(`${k}=`)).length===1&&lines.includes(`${k}=${v}`))}})
+  if(ok) for(const [key,value] of Object.entries(edits)) observed.set(key,value);
+  return ok;
+ }
+ async function confirm(){return confirmWrite(name,async expected=>{const raw=await readFile();if(raw==='__ABSENT__\n')return false;const lines=raw.split(/\r?\n/);return Object.entries(expected).every(([k,v])=>lines.filter(x=>x.startsWith(`${k}=`)).length===1&&lines.includes(`${k}=${v}`))})}
+ return Object.freeze({probe,save,confirm,get observed(){return new Map(observed)}})
+}
+export default createAdvancedPolicy;
