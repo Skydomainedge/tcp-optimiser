@@ -81,7 +81,7 @@ function mockExec(cmd) {
 		return { errno: 0, stdout: JSON.stringify({
 			build: { version: '3.0.0', git_sha: 'preview', build_epoch: 0 },
 			active_iface: 'wlan0', module_active: true, algorithm: 'bbr', default_qdisc: 'fq_codel',
-			available_algorithms: ['bbr', 'bbr2', 'cubic', 'westwood', 'reno', 'htcp', 'vegas', 'yeah', 'illinois', 'dctcp', 'cdg', 'bic', 'highspeed', 'hybla', 'nv', 'scalable', 'lp'],
+			available_algorithms: ['bbr', 'bbr2', 'cubic', 'westwood', 'veno', 'reno', 'htcp', 'vegas', 'yeah', 'illinois', 'dctcp', 'cdg', 'bic', 'highspeed', 'hybla', 'nv', 'scalable', 'lp'],
 			proxy: 'Mihomo · TPROXY', hosts: 'none', init_windows: [32, 32],
 			tcp: { retrans: 1234, in_segs: 15234567, out_segs: 12345678 },
 			iface: { rx_bytes: 1234567890, tx_bytes: 987654321 },
@@ -93,7 +93,7 @@ function mockExec(cmd) {
 		}), stderr: '' };
 	}
 	if (cmd.includes('tcp_available_congestion_control'))
-		return { errno: 0, stdout: 'bbr bbr2 cubic westwood reno htcp vegas yeah illinois dctcp cdg bic highspeed hybla nv scalable lp', stderr: '' };
+		return { errno: 0, stdout: 'bbr bbr2 cubic westwood veno reno htcp vegas yeah illinois dctcp cdg bic highspeed hybla nv scalable lp', stderr: '' };
 	if (cmd.includes('tcp_congestion_control'))
 		return { errno: 0, stdout: 'bbr', stderr: '' };
 	if (cmd.includes('qdisc-capability-read-only'))
