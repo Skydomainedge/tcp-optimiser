@@ -1,11 +1,13 @@
-import { exec, toast, shellQuote } from './kernelsu.js';
+import { execReadOnly, toast, shellQuote } from './kernelsu.js';
 import { haptic } from './motion.js';
 import I18N from './i18n.js';
 import router_state from './router.js';
-import { addLog } from './logs.js';
-import { fetchIsConfigFile, getDefaultQdisc, getQdiscCapabilities, setDefaultQdisc } from './common.js';
+import { fetchIsConfigFile, getDefaultQdisc, getQdiscCapabilities } from './common.js';
 import { ALL_ALGOS, ALL_QDISCS, getAlgorithmDescription, getQdiscDescription } from './capabilities.js';
 import { setDynamicColorEnabled, setThemeMode } from './theme.js';
+import { createDraft, isWriteBlocked, writeStatus } from './state.js';
+import { WRITE_DISABLED_NOTICE, SAVE_NOTICE, UNKNOWN_NOTICE, disableDeviceControl, ordinaryExpected, saveOrdinaryConfig, confirmOrdinaryConfig } from './settings-safety.js';
+const settingsDraft = createDraft({ wlanAlgo: 'cubic', rmnetAlgo: 'cubic', killConnections: false, initcwndInitrwnd: false });
 
 let advancedInitialized = false;
 
@@ -13,7 +15,7 @@ async function getSelectedAlgorithm(prefix) {
 	if (!['wlan', 'rmnet_data'].includes(prefix)) return null;
 	try {
 		const dir = router_state.moduleInformation.moduleDir;
-		const { stdout } = await exec(`for f in ${shellQuote(dir)}/${prefix}_*; do [ -f "$f" ] && printf '%s\n' "\${f##*/}"; done`);
+		const { stdout } = await execReadOnly(`for f in ${shellQuote(dir)}/${prefix}_*; do [ -f "$f" ] && printf '%s\n' "\${f##*/}"; done`);
 		const selected = stdout.split('\n')
 			.map(name => name.trim())
 			.filter(name => name.startsWith(`${prefix}_`))
@@ -38,20 +40,18 @@ async function checkAndGetPrefixValueExists(prefix) {
 const fetchAvailableAlgorithms = async (force = false) => {
 	if (!force && router_state.available_algorithms.length > 0) return;
 	try {
-		const { stdout: output } = await exec('cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null');
+		const { stdout: output } = await execReadOnly('cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null');
 		const algos = output.trim().split(/\s+/).filter(a => ALL_ALGOS.includes(a));
 		if (algos.length > 0) {
 			router_state.available_algorithms = algos;
-			// Update cache for next time
-			const dir = router_state.moduleInformation?.moduleDir || '/data/adb/modules/tcp_optimiser';
-			await exec(`printf '%s\\n' ${shellQuote(algos.join(' '))} > ${shellQuote(`${dir}/available_algos`)} 2>/dev/null`).catch(() => {});
+
 			return;
 		}
 	} catch (e) {}
 	// Fallback: try cached file
 	try {
 		const dir = router_state.moduleInformation?.moduleDir || '/data/adb/modules/tcp_optimiser';
-		const { stdout: cached } = await exec(`cat ${shellQuote(`${dir}/available_algos`)} 2>/dev/null`);
+		const { stdout: cached } = await execReadOnly(`cat ${shellQuote(`${dir}/available_algos`)} 2>/dev/null`);
 		const algos = cached.trim().split(/\s+/).filter(a => ALL_ALGOS.includes(a));
 		if (algos.length > 0) {
 			router_state.available_algorithms = algos;
@@ -163,11 +163,6 @@ function refreshCapabilityLabels() {
 	if (qdiscDescription && activeQdisc) qdiscDescription.textContent = getQdiscDescription(activeQdisc, I18N.currentLang);
 }
 
-function algorithmMarkerCommand(dir, prefix, algorithm) {
-	const selected = shellQuote(`${dir}/${prefix}_${algorithm}`);
-	return `touch ${selected} && for f in ${shellQuote(dir)}/${prefix}_*; do [ "$f" = ${selected} ] || rm -f "$f"; done`;
-}
-
 function initThemeSettings() {
 	const savedMode = localStorage.getItem('tcp_themeMode') || 'auto';
 
@@ -212,93 +207,61 @@ export async function initSettings() {
 		});
 	});
 
+	const loadVersion = settingsDraft.snapshot().version;
 	if (router_state.available_algorithms.length === 0) await fetchAvailableAlgorithms();
 	if (router_state.settingsPageParams.killConnections == null)
 		router_state.settingsPageParams.killConnections = await fetchIsConfigFile("kill_connections");
 	if (router_state.settingsPageParams.initcwndInitrwnd == null)
 		router_state.settingsPageParams.initcwndInitrwnd = await fetchIsConfigFile("initcwnd_initrwnd");
 
-	killConnections.checked = router_state.settingsPageParams.killConnections;
-	initcwndInitrwnd.checked = router_state.settingsPageParams.initcwndInitrwnd;
-
-	// Build algo chip selectors
-	const wlanAlgo = await checkAndGetPrefixValueExists("wlan");
-	const rmnetAlgo = await checkAndGetPrefixValueExists("rmnet_data");
-
-	buildAlgoChips('wifi-algo-chips', wlanAlgo || 'cubic', (algo) => {
-		router_state.settingsPageParams.wlanAlgo = algo;
-	});
-
-	buildAlgoChips('cell-algo-chips', rmnetAlgo || 'cubic', (algo) => {
-		router_state.settingsPageParams.rmnetAlgo = algo;
-	});
-
+	settingsDraft.observe({
+        wlanAlgo: await checkAndGetPrefixValueExists('wlan') || 'cubic',
+        rmnetAlgo: await checkAndGetPrefixValueExists('rmnet_data') || 'cubic',
+        killConnections: router_state.settingsPageParams.killConnections === true,
+        initcwndInitrwnd: router_state.settingsPageParams.initcwndInitrwnd === true,
+    }, loadVersion);
+    const initial = settingsDraft.snapshot().value;
+    killConnections.checked = initial.killConnections;
+    initcwndInitrwnd.checked = initial.initcwndInitrwnd;
+    killConnections.addEventListener('change', () => settingsDraft.edit({ killConnections: killConnections.checked }));
+    initcwndInitrwnd.addEventListener('change', () => settingsDraft.edit({ initcwndInitrwnd: initcwndInitrwnd.checked }));
+    buildAlgoChips('wifi-algo-chips', initial.wlanAlgo, algo => settingsDraft.edit({ wlanAlgo: algo }));
+    buildAlgoChips('cell-algo-chips', initial.rmnetAlgo, algo => settingsDraft.edit({ rmnetAlgo: algo }));
+    disableDeviceControl(forceApplyBtn);
+    const safetyNote = document.createElement('p');
+    safetyNote.textContent = WRITE_DISABLED_NOTICE + ' ' + SAVE_NOTICE;
+    applyBtn.after(safetyNote);
+    const confirmBtn = document.createElement('button');
+    confirmBtn.type = 'button';
+    confirmBtn.textContent = '只读确认未决保存 / Confirm pending save (read-only)';
+    applyBtn.after(confirmBtn);
+    function refreshSaveState() {
+        applyBtn.disabled = isWriteBlocked();
+        applyBtn.textContent = I18N.t('settings_apply_btn');
+        confirmBtn.disabled = writeStatus('settings') !== 'unknown';
+    }
+    confirmBtn.addEventListener('click', async () => {
+        confirmBtn.disabled = true;
+        const ok = await confirmOrdinaryConfig();
+        toast(ok ? SAVE_NOTICE : UNKNOWN_NOTICE);
+        refreshSaveState();
+    });
+    refreshSaveState();
 	async function applySettings() {
-		const dir = router_state.moduleInformation.moduleDir;
-		const wifiAlgorithm = router_state.settingsPageParams.wlanAlgo || 'cubic';
-		const cellAlgorithm = router_state.settingsPageParams.rmnetAlgo || 'cubic';
-		const settings = {
-			wifiAlgorithm,
-			cellularAlgorithm: cellAlgorithm,
-			killOnChange: killConnections.checked,
-			setInitcwndInitrwndOnChange: initcwndInitrwnd.checked,
-		};
-
-		applyBtn.disabled = forceApplyBtn.disabled = true;
-		applyBtn.textContent = I18N.t('settings_applying');
-
-		try {
-			const validAlgos = new Set(router_state.available_algorithms);
-			if (!validAlgos.has(settings.wifiAlgorithm) || !validAlgos.has(settings.cellularAlgorithm)) {
-				toast(I18N.t('toast_invalid_algo'));
-				return false;
-			}
-			const killCommand = settings.killOnChange
-				? `touch ${shellQuote(`${dir}/kill_connections`)}`
-				: `rm -f ${shellQuote(`${dir}/kill_connections`)}`;
-			const initCommand = settings.setInitcwndInitrwndOnChange
-				? `touch ${shellQuote(`${dir}/initcwnd_initrwnd`)}`
-				: `rm -f ${shellQuote(`${dir}/initcwnd_initrwnd`)}`;
-
-			await exec(
-				algorithmMarkerCommand(dir, 'wlan', settings.wifiAlgorithm) +
-				` && ${algorithmMarkerCommand(dir, 'rmnet_data', settings.cellularAlgorithm)}` +
-				` && rm -f ${shellQuote(`${dir}/pacing_ca`)} ${shellQuote(`${dir}/pacing_ss`)}` +
-				` && ${killCommand} && ${initCommand}`
-			);
-
-			router_state.settingsPageParams.killConnections = settings.killOnChange;
-			router_state.settingsPageParams.initcwndInitrwnd = settings.setInitcwndInitrwndOnChange;
-			await addLog(`Settings: WiFi=${settings.wifiAlgorithm}, Cellular=${settings.cellularAlgorithm}`);
-			toast(I18N.t('toast_settings_applied'));
-			haptic('success');
-			return true;
-		} catch (error) {
-			console.error('Error applying settings:', error);
-			toast(I18N.t('toast_error'));
-			haptic('error');
-			return false;
-		} finally {
-			applyBtn.disabled = forceApplyBtn.disabled = false;
-			applyBtn.textContent = I18N.t('settings_apply_btn');
-		}
-	}
-
-	applyBtn.addEventListener('click', async () => {
-		if (await applySettings()) toast(I18N.t('toast_toggle_connection'));
-	});
-
-	forceApplyBtn.addEventListener('click', async () => {
-		if (!await applySettings()) return;
-		const dir = router_state.moduleInformation.moduleDir;
-		try {
-			await exec(`touch ${shellQuote(`${dir}/force_apply`)} && chmod 644 ${shellQuote(`${dir}/force_apply`)}`);
-			toast(I18N.t('toast_wait_5s'));
-		} catch (error) {
-			console.error('Error forcing settings apply:', error);
-			toast(I18N.t('toast_error'));
-		}
-	});
+        if (isWriteBlocked()) { toast(UNKNOWN_NOTICE); return false; }
+        const snapshot = settingsDraft.snapshot();
+        const expected = ordinaryExpected(router_state.moduleInformation.moduleDir, snapshot.value);
+        applyBtn.disabled = true;
+        const ok = await saveOrdinaryConfig(expected, router_state.available_algorithms);
+        if (ok) {
+            settingsDraft.saved(snapshot.value, snapshot.version);
+            if (!settingsDraft.dirty) Object.assign(router_state.settingsPageParams, snapshot.value);
+        }
+        refreshSaveState();
+        toast(ok ? SAVE_NOTICE : isWriteBlocked() ? UNKNOWN_NOTICE : I18N.t('toast_invalid_algo'));
+        return ok;
+    }
+    applyBtn.addEventListener('click', applySettings);
 
 	// Qdisc selector
 	const currentQdisc = await getDefaultQdisc();
@@ -335,26 +298,7 @@ export async function initSettings() {
 				chip.appendChild(mark);
 			}
 			if (q === currentQdisc) chip.classList.add('selected');
-			chip.addEventListener('click', async () => {
-				if (state !== 'supported') {
-					toast(`${q}: ${getQdiscDescription(q, I18N.currentLang)}`);
-					return;
-				}
-				if (chip.classList.contains('selected')) return;
-				const ok = await setDefaultQdisc(q);
-				if (ok) {
-					qdiscContainer.querySelectorAll('.algo-chip.selected').forEach(c => c.classList.remove('selected'));
-					chip.classList.add('selected');
-					const description = document.getElementById('qdisc-description');
-					if (description) description.textContent = getQdiscDescription(q, I18N.currentLang);
-					addLog(`Global qdisc changed: ${q}`);
-					toast(I18N.t('toast_qdisc_set', { qdisc: q }));
-					haptic('success');
-				} else {
-					toast(I18N.t('toast_qdisc_fail', { qdisc: q }));
-					haptic('error');
-				}
-			});
+			disableDeviceControl(chip);
 			qdiscContainer.appendChild(chip);
 		});
 		const description = document.getElementById('qdisc-description');
@@ -489,7 +433,7 @@ async function initAdvancedKnobs() {
 	advancedInitialized = true;
 	try {
 		const entries = ADVANCED_SYSCTLS.map(item => shellQuote(`${item.key}|${item.path}`)).join(' ');
-		const { stdout } = await exec(`# advanced-sysctl-probe
+		const { stdout } = await execReadOnly(`# advanced-sysctl-probe
 for entry in ${entries}; do
 	key=\${entry%%|*}; path=\${entry#*|}
 	if [ -r "$path" ]; then printf '%s=' "$key"; cat "$path" 2>/dev/null || printf '__UNAVAILABLE__\\n'
@@ -601,7 +545,7 @@ function createAdvancedControl(item, rawValue) {
 	const input = document.createElement('input');
 	input.id = `adv-${item.key}`;
 	input.dataset.sysctlKey = item.key;
-	input.disabled = !supported;
+	disableDeviceControl(input);
 	if (item.boolean) {
 		input.type = 'checkbox';
 		input.checked = rawValue === '1';
@@ -626,47 +570,11 @@ function createAdvancedControl(item, rawValue) {
 }
 
 function bindAdvancedApply() {
+	disableDeviceControl(document.getElementById('apply-advanced-btn'));
 	document.getElementById('apply-advanced-btn')?.addEventListener('click', applyAdvancedSettings);
 }
 
-async function applyAdvancedSettings() {
-	const btn = document.getElementById('apply-advanced-btn');
-	btn.disabled = true;
-	btn.textContent = I18N.t('settings_applying');
-	try {
-		const values = [];
-		for (const item of ADVANCED_SYSCTLS) {
-			const input = document.getElementById(`adv-${item.key}`);
-			if (!input || input.disabled) continue;
-			const value = item.boolean ? (input.checked ? 1 : 0) : Number.parseInt(input.value, 10);
-			if (!Number.isInteger(value) || value < item.min || value > item.max) throw new Error(`Invalid value for ${item.key}`);
-			values.push({ item, input, value });
-		}
-		if (values.length === 0) throw new Error('No supported sysctls');
-		const dir = router_state.moduleInformation.moduleDir;
-		const writes = values.map(({ item, value }) => `printf '%s\\n' ${value} > ${shellQuote(item.path)} && actual=$(cat ${shellQuote(item.path)} 2>/dev/null) && [ "$actual" = "${value}" ] || exit 1; printf '${item.key}=%s\\n' "$actual"`).join('\n');
-		const dedicatedKeys = new Set(['tcp_ecn', 'tcp_fastopen']);
-		const config = values.filter(({ item }) => !dedicatedKeys.has(item.key)).map(({ item, value }) => `printf '%s\\n' ${shellQuote(`${item.key}=${value}`)}`).join('\n');
-		const dedicatedWrites = values.filter(({ item }) => dedicatedKeys.has(item.key)).map(({ item, value }) => `printf '%s\\n' ${value} > ${shellQuote(`${dir}/${item.key}`)}`).join(' && ');
-		const configPath = shellQuote(`${dir}/advanced.conf`);
-		const { stdout } = await exec(`# advanced-sysctl-apply
-${writes}
-{ ${config}; } > ${configPath}.tmp && mv ${configPath}.tmp ${configPath}${dedicatedWrites ? ` && ${dedicatedWrites}` : ''} && touch ${shellQuote(`${dir}/force_apply`)}`);
-		const verified = parseKeyValueOutput(stdout);
-		for (const { item, input, value } of values) {
-			if (verified.get(item.key) !== String(value)) throw new Error(`Readback failed for ${item.key}`);
-			input.dataset.initialValue = String(value);
-		}
-		addLog(`Advanced kernel controls applied: ${values.length} verified values`);
-		toast(I18N.t('toast_advanced_applied_count', { count: values.length }));
-	} catch (error) {
-		console.error('Failed to apply advanced settings:', error);
-		toast(I18N.t('toast_error'));
-	} finally {
-		btn.disabled = false;
-		btn.textContent = I18N.t('settings_apply_advanced');
-	}
-}
+async function applyAdvancedSettings() { toast(WRITE_DISABLED_NOTICE); return false; }
 
 async function initDebugToggle() {
 	const toggle = document.getElementById('debug-toggle');
@@ -678,19 +586,7 @@ async function initDebugToggle() {
 	toggle.checked = enabled;
 	setDebugMode(enabled);
 
-	toggle.addEventListener('change', async () => {
-		const on = toggle.checked;
-		try {
-			await exec(on ? `touch ${shellQuote(`${dir}/debug_mode`)}` : `rm -f ${shellQuote(`${dir}/debug_mode`)}`);
-		} catch (error) {
-			toggle.checked = !on;
-			toast(I18N.t('toast_error'));
-			return;
-		}
-		localStorage.setItem('tcp_debug_enabled', on ? 'true' : 'false');
-		setDebugMode(on);
-		toast(on ? I18N.t('debug_on') : I18N.t('debug_off'));
-	});
+	disableDeviceControl(toggle);
 }
 
 function setDebugMode(on) {
@@ -717,13 +613,13 @@ async function initBasebandBackup() {
 
 	// Detect partitions
 	try {
-		const { stdout } = await exec('ls -1 /dev/block/by-name/ 2>/dev/null');
+		const { stdout } = await execReadOnly('ls -1 /dev/block/by-name/ 2>/dev/null');
 		const allParts = stdout.split('\n').filter(Boolean);
 		const modemHits = allParts.filter(n => MODEM_PARTS.includes(n));
 
 		for (const name of modemHits) {
 			try {
-				const { stdout: sizeOut } = await exec(`blockdev --getsize64 /dev/block/by-name/${name} 2>/dev/null`);
+				const { stdout: sizeOut } = await execReadOnly(`blockdev --getsize64 /dev/block/by-name/${name} 2>/dev/null`);
 				const bytes = parseInt(sizeOut.trim());
 				partitionInfos.push({ name, bytes: bytes || 0 });
 			} catch (e) {
@@ -733,12 +629,12 @@ async function initBasebandBackup() {
 
 		// Also try /dev/block/bootdevice/by-name/ for Qualcomm
 		if (partitionInfos.length === 0) {
-			const { stdout: qcom } = await exec('ls -1 /dev/block/bootdevice/by-name/ 2>/dev/null');
+			const { stdout: qcom } = await execReadOnly('ls -1 /dev/block/bootdevice/by-name/ 2>/dev/null');
 			const qcomParts = qcom.split('\n').filter(Boolean);
 			const qcomHits = qcomParts.filter(n => MODEM_PARTS.includes(n));
 			for (const name of qcomHits) {
 				try {
-					const { stdout: sizeOut } = await exec(`blockdev --getsize64 /dev/block/bootdevice/by-name/${name} 2>/dev/null`);
+					const { stdout: sizeOut } = await execReadOnly(`blockdev --getsize64 /dev/block/bootdevice/by-name/${name} 2>/dev/null`);
 					partitionInfos.push({ name, bytes: parseInt(sizeOut.trim()) || 0 });
 				} catch (e) {
 					partitionInfos.push({ name, bytes: 0 });
@@ -794,77 +690,7 @@ async function initBasebandBackup() {
 		});
 	}
 
-	if (backupBtn) {
-		backupBtn.addEventListener('click', async () => {
-			const chips = listEl?.querySelectorAll('.bb-partition-chip.checked');
-			if (!chips || chips.length === 0) {
-				toast(I18N.t('bb_select_warn'));
-				return;
-			}
-
-			const path = normalizeBackupPath(pathInput?.value || '/sdcard/Download/baseband_backup');
-			if (!path) {
-				toast(I18N.t('toast_error'));
-				return;
-			}
-			const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-			const dir = `${path}/${stamp}`;
-
-			backupBtn.disabled = true;
-			backupBtn.textContent = I18N.t('bb_backing_up');
-			if (statusEl) { statusEl.hidden = false; statusEl.className = 'bb-status'; statusEl.textContent = ''; }
-
-			const results = [];
-			const completed = [];
-			try {
-				await exec(`mkdir -p ${shellQuote(dir)}`);
-				for (const chip of chips) {
-					const idx = Number.parseInt(chip.dataset.idx, 10);
-					const p = partitionInfos[idx];
-					if (!p || !MODEM_PARTS.includes(p.name)) continue;
-					const outFile = `${dir}/${p.name}.img`;
-					results.push(`  Dumping ${p.name.toUpperCase()}...`);
-
-					try {
-						const src = await findPartitionPath(p.name);
-						await exec(`dd if=${shellQuote(src)} of=${shellQuote(outFile)} bs=4M`);
-						const { stdout: savedSize } = await exec(`stat -c %s ${shellQuote(outFile)}`);
-						const actual = Number.parseInt(savedSize.trim(), 10);
-						if (!Number.isFinite(actual) || actual <= 0 || (p.bytes > 0 && actual !== p.bytes)) {
-							throw new Error(`size mismatch (${actual || 0}/${p.bytes || '?'})`);
-						}
-						completed.push({ partition: p, source: src });
-						results.push(`    \u2713 OK`);
-					} catch (error) {
-						results.push(`    \u2717 Failed: ${error.message || error}`);
-					}
-				}
-
-				if (completed.length > 0) {
-					const restoreSh = `${dir}/restore.sh`;
-					const scriptLines = ['#!/system/bin/sh', '# Review device and partition paths before running.', 'set -eu', ''];
-					for (const { partition, source } of completed) {
-						scriptLines.push(`dd if=${shellQuote(`${dir}/${partition.name}.img`)} of=${shellQuote(source)} bs=4M`);
-					}
-					await exec(`printf '%s\n' ${shellQuote(scriptLines.join('\n'))} > ${shellQuote(restoreSh)} && chmod 700 ${shellQuote(restoreSh)}`);
-					results.push(`  restore.sh \u2713 created`);
-				}
-
-				if (statusEl) {
-					statusEl.className = completed.length === chips.length ? 'bb-status success' : 'bb-status';
-					statusEl.textContent = `${I18N.t('bb_complete')}\n${dir}\n\n` + results.join('\n');
-				}
-				toast(completed.length > 0 ? I18N.t('bb_toast_done') : I18N.t('toast_error'));
-			} catch (error) {
-				console.error('Baseband backup failed:', error);
-				if (statusEl) statusEl.textContent = `${I18N.t('toast_error')}: ${error.message || error}`;
-				toast(I18N.t('toast_error'));
-			} finally {
-				backupBtn.disabled = false;
-				backupBtn.textContent = I18N.t('bb_backup_btn');
-			}
-		});
-	}
+	disableDeviceControl(backupBtn);
 }
 
 function normalizeBackupPath(value) {
@@ -878,11 +704,11 @@ function normalizeBackupPath(value) {
 async function findPartitionPath(name) {
 	if (!/^[A-Za-z0-9_.-]+$/.test(name)) throw new Error('Invalid partition name');
 	try {
-		const { stdout } = await exec(`readlink -f /dev/block/by-name/${name} 2>/dev/null`);
+		const { stdout } = await execReadOnly(`readlink -f /dev/block/by-name/${name} 2>/dev/null`);
 		if (isSafeBlockPath(stdout.trim())) return stdout.trim();
 	} catch (e) {}
 	try {
-		const { stdout } = await exec(`readlink -f /dev/block/bootdevice/by-name/${name} 2>/dev/null`);
+		const { stdout } = await execReadOnly(`readlink -f /dev/block/bootdevice/by-name/${name} 2>/dev/null`);
 		if (isSafeBlockPath(stdout.trim())) return stdout.trim();
 	} catch (e) {}
 	return `/dev/block/by-name/${name}`;
@@ -952,6 +778,7 @@ function initPresets() {
 			mark.setAttribute('aria-hidden', 'true');
 			chip.appendChild(mark);
 		}
+		disableDeviceControl(chip);
 		container.appendChild(chip);
 	});
 
@@ -1035,7 +862,7 @@ function normalizePreset(value) {
 
 async function readInteger(command, fallback, min, max) {
 	try {
-		const { stdout } = await exec(command);
+		const { stdout } = await execReadOnly(command);
 		const value = Number.parseInt(stdout.trim(), 10);
 		return Number.isInteger(value) && value >= min && value <= max ? value : fallback;
 	} catch (error) {
@@ -1068,47 +895,4 @@ async function buildCurrentPreset() {
 	};
 }
 
-async function applyPreset(preset) {
-	preset = normalizePreset(preset);
-	if (!preset || !router_state.available_algorithms.includes(preset.wlanAlgo) || !router_state.available_algorithms.includes(preset.cellAlgo)) {
-		toast(I18N.t('toast_invalid_algo'));
-		return;
-	}
-	const dir = router_state.moduleInformation.moduleDir;
-	const killFile = shellQuote(`${dir}/kill_connections`);
-	const initcwndFile = shellQuote(`${dir}/initcwnd_initrwnd`);
-	const killFiles = preset.killConnections ? ` && touch ${killFile}` : ` && rm -f ${killFile}`;
-	const initcwndFiles = preset.initcwndInitrwnd ? ` && touch ${initcwndFile}` : ` && rm -f ${initcwndFile}`;
-	const pacingFiles = preset.pacing_ca == null
-		? ` && rm -f ${shellQuote(`${dir}/pacing_ca`)} ${shellQuote(`${dir}/pacing_ss`)}`
-		: ` && printf '%s\n' ${preset.pacing_ca} > ${shellQuote(`${dir}/pacing_ca`)}` +
-			` && printf '%s\n' ${preset.pacing_ss} > ${shellQuote(`${dir}/pacing_ss`)}`;
-
-	try {
-		await exec(
-			algorithmMarkerCommand(dir, 'wlan', preset.wlanAlgo) +
-			` && ${algorithmMarkerCommand(dir, 'rmnet_data', preset.cellAlgo)}` +
-			killFiles + initcwndFiles + pacingFiles
-		);
-		if (!await setDefaultQdisc(preset.qdisc)) throw new Error('qdisc rejected');
-		await exec(`printf '%s\n' ${preset.tcp_fastopen} > /proc/sys/net/ipv4/tcp_fastopen && printf '%s\n' ${preset.tcp_ecn} > /proc/sys/net/ipv4/tcp_ecn && printf '%s\n' ${preset.tcp_fastopen} > ${shellQuote(`${dir}/tcp_fastopen`)} && printf '%s\n' ${preset.tcp_ecn} > ${shellQuote(`${dir}/tcp_ecn`)} && touch ${shellQuote(`${dir}/force_apply`)}`);
-	} catch (error) {
-		console.error('Failed to apply preset:', error);
-		toast(I18N.t('toast_error'));
-		return;
-	}
-
-	router_state.settingsPageParams.wlanAlgo = preset.wlanAlgo;
-	router_state.settingsPageParams.rmnetAlgo = preset.cellAlgo;
-	router_state.settingsPageParams.killConnections = preset.killConnections;
-	router_state.settingsPageParams.initcwndInitrwnd = preset.initcwndInitrwnd;
-
-	// Mark preset as active
-	localStorage.setItem('tcp_active_preset', preset.name);
-	document.querySelectorAll('#preset-list .preset-chip').forEach(c => c.classList.remove('active'));
-	const activeEl = [...document.querySelectorAll('#preset-list .preset-chip')].find(chip => chip.dataset.name === preset.name);
-	if (activeEl) activeEl.classList.add('active');
-
-	addLog(`Preset applied: ${preset.name} (WiFi=${preset.wlanAlgo}, Cell=${preset.cellAlgo})`);
-	toast(I18N.t('toast_preset_applied', { name: preset.name }));
-}
+async function applyPreset() { toast(WRITE_DISABLED_NOTICE); return false; }

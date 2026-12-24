@@ -107,8 +107,9 @@ for (const page of ['settings', 'adv']) {
   });
 }
 
-function commonHarness(exec) {
-  const c = vm.createContext({ exec, ALL_QDISCS: ['fq', 'fq_codel', 'cake', 'pfifo_fast', 'codel', 'fq_pie', 'pfifo', 'pie', 'pfifo_head_drop'], shellQuote: value => `'${String(value).replaceAll("'", "'\"'\"'")}'`, router_state: { moduleInformation: {} }, reportProbeFailure() {}, Date, setTimeout, clearTimeout });
+function commonHarness(exec, spawnReadOnly = exec) {
+  const createReadCoordinator = (_name, reader) => ({ read: reader });
+  const c = vm.createContext({ exec, execReadOnly: spawnReadOnly, spawnReadOnly, createReadCoordinator, isBridgeAvailable: () => true, ALL_QDISCS: ['fq', 'fq_codel', 'cake', 'pfifo_fast', 'codel', 'fq_pie', 'pfifo', 'pie', 'pfifo_head_drop'], shellQuote: value => `'${String(value).replaceAll("'", "'\"'\"'")}'`, router_state: { moduleInformation: {} }, reportProbeFailure() {}, Date, setTimeout, clearTimeout });
   vm.runInContext(stripImports(source('common.js')), c);
   return c;
 }
@@ -188,4 +189,105 @@ test('runtime command uses isolated shell and shell timeout', async () => {
   assert.match(command, /timeout 12s sh -c/);
   assert.match(command, /else sh -c/);
   assert.doesNotMatch(command, /exec "\$rust_bin"/);
+});
+
+function spawnHarness(handler) {
+  const timers = new Map();
+  let serial = 0;
+  const window = { location: { search: '', hostname: 'device', protocol: 'file:' } };
+  window.ksu = { spawn: (command, args, options, name) => handler(window, command, JSON.parse(args), JSON.parse(options), name), exec() { throw new Error('Synchronous fallback forbidden'); } };
+  const c = vm.createContext({ window, URLSearchParams, console, setTimeout: fn => { timers.set(++serial, fn); return serial; }, clearTimeout: id => timers.delete(id) });
+  vm.runInContext(stripImports(source('kernelsu.js')), c);
+  return { c, window, timers };
+}
+
+test('spawn reconstructs host readLine frames including blank lines and leaves emit tombstone', async () => {
+  let name;
+  const h = spawnHarness((w, command, args, options, cb) => {
+    name = cb;
+    assert.equal(command, 'sh');
+    for (const line of ['id=module', '', 'version=3']) w[cb].emit('stdout', line);
+    w[cb].emit('stderr', 'warning');
+    w[cb].emit('exit', '0');
+  });
+  const result = await h.c.execReadOnly('cat module.prop');
+  assert.equal(result.stdout, 'id=module\n\nversion=3\n');
+  assert.equal(result.stderr, 'warning\n');
+  assert.equal(h.timers.size, 0);
+  assert.equal(typeof h.window[name].emit, 'function');
+  assert.doesNotThrow(() => h.window[name].emit('stdout', 'late'));
+  assert.doesNotThrow(() => h.window[name].emit('exit', 1));
+});
+
+test('spawn timeout ignores real global-name late events without sync fallback', async () => {
+  let name;
+  const h = spawnHarness((w, command, args, options, cb) => { name = cb; });
+  const promise = h.c.execReadOnly('sleep 20', 10).catch(error => error);
+  const [id, timer] = [...h.timers][0];
+  h.timers.delete(id);
+  timer();
+  assert.equal((await promise).errno, 'ETIMEDOUT');
+  assert.doesNotThrow(() => h.window[name].emit('stdout', 'late'));
+  assert.doesNotThrow(() => h.window[name].emit('exit', 0));
+});
+
+test('read-only shell quoting survives multiline quotes metacharacters and executes outer timeout', async () => {
+  const command = "printf '%s\\n' \"quote' \\\" dollar\\$ semi;\"\nprintf '%s\\n' 'second'";
+  let joined;
+  const h = spawnHarness((w, executable, args, options, name) => {
+    joined = [executable, ...args].join(' ');
+    const run = spawnSync('sh', ['-c', joined], { encoding: 'utf8' });
+    for (const line of run.stdout.trimEnd().split('\n')) w[name].emit('stdout', line);
+    w[name].emit('exit', run.status);
+  });
+  assert.equal((await h.c.execReadOnly(command)).stdout, "quote' \" dollar$ semi;\nsecond\n");
+  assert.match(joined, /timeout 10s/);
+});
+
+test('spawn output overflow rejects and late emit is safe', async () => {
+  let name;
+  const h = spawnHarness((w, cmd, args, opts, cb) => { name = cb; w[cb].emit('stdout', 'x'.repeat(1024 * 1024)); });
+  await assert.rejects(h.c.execReadOnly('read'), error => error.errno === 'EOVERFLOW');
+  assert.doesNotThrow(() => h.window[name].emit('exit', 0));
+  assert.equal(h.timers.size, 0);
+});
+
+test('stats shares in-flight work, backs off failure, never launches compatibility probes and pauses hidden', async () => {
+  let calls = 0, release, now = 10000;
+  const document = { visibilityState: 'visible', addEventListener() {} };
+  const c = vm.createContext({ document, window: { addEventListener() {} }, Date: { now: () => now }, console: { warn() {} }, setTimeout, clearTimeout,
+    router_state: { homePageParams: {}, current_active_page: 'home' },
+    getRuntimeSnapshot: () => { calls++; return new Promise((resolve, reject) => { release = () => reject(new Error('failed')); }); },
+  });
+  const text = source('stats.js').replace(/^import[\s\S]*?from '\.\/common.js';\n/, '');
+  vm.runInContext(stripImports(text), c);
+  const a = c.updateStats();
+  assert.strictEqual(c.updateStats(), a);
+  assert.equal(calls, 1);
+  release(); await a;
+  await c.updateStats(); assert.equal(calls, 1);
+  now += 5001;
+  const b = c.updateStats(); assert.equal(calls, 2); release(); await b;
+  document.visibilityState = 'hidden'; now += 60000;
+  await c.updateStats(); assert.equal(calls, 2);
+});
+
+test('router cancels hidden timer, gates entry and resumes without overlapping in-flight tick', async () => {
+  let visibility, release, calls = 0, serial = 0;
+  const timers = new Map();
+  const document = { visibilityState: 'visible', addEventListener(type, fn) { if (type === 'visibilitychange') visibility = fn; } };
+  const c = vm.createContext({ document, window: { addEventListener() {} }, console, setReadLifecycle() {},
+    setTimeout: fn => { timers.set(++serial, fn); return serial; }, clearTimeout: id => timers.delete(id),
+    updateModuleStatus: () => { calls++; return new Promise(resolve => { release = resolve; }); }, updateHomeUI() {},
+  });
+  vm.runInContext(stripImports(source('router.js')) + '\nglobalThis.start = startRealtimeUpdater; globalThis.tick = runRealtimeUpdate; globalThis.state = router_state;', c);
+  c.state.isInitializing = false;
+  c.start(); assert.equal(timers.size, 1);
+  document.visibilityState = 'hidden'; visibility(); assert.equal(timers.size, 0);
+  await c.tick(); assert.equal(calls, 0);
+  document.visibilityState = 'visible'; visibility(); assert.equal(timers.size, 1);
+  const [id, fn] = [...timers][0]; timers.delete(id); const running = fn(); assert.equal(calls, 1);
+  document.visibilityState = 'hidden'; visibility();
+  document.visibilityState = 'visible'; visibility(); visibility(); assert.equal(timers.size, 0);
+  release(); await running; assert.equal(timers.size, 1);
 });

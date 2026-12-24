@@ -7,6 +7,7 @@ import { initSettings, syncAdvancedNavVisibility } from './settings.js';
 import { updateStats, initStatsUI } from './stats.js';
 import { initDynamicColorTheme } from './theme.js';
 import { initMotion } from './motion.js';
+import { setReadLifecycle } from './state.js';
 
 const router_state = {
 	moduleInformation: null,
@@ -39,6 +40,7 @@ const router_state = {
 };
 
 let updateTimer = null;
+let updateInFlight = false;
 let lastStatusUpdate = 0;
 let settingsInitPromise = null;
 const VALID_PAGES = new Set(['home', 'stats', 'settings', 'logs', 'adv']);
@@ -83,6 +85,13 @@ function showPage(pageName, push = true) {
 	}
 }
 
+document.addEventListener('visibilitychange', () => {
+	const hidden = document.visibilityState !== 'visible';
+	setReadLifecycle(hidden);
+	if (hidden) { clearTimeout(updateTimer); updateTimer = null; }
+	if (!hidden && !router_state.isInitializing) startRealtimeUpdater();
+});
+
 window.addEventListener('popstate', (e) => {
 	const page = e.state?.page || 'home';
 	showPage(page, false);
@@ -97,6 +106,9 @@ async function updateUI() {
 }
 
 const runRealtimeUpdate = async () => {
+	updateTimer = null;
+	if (document.visibilityState !== 'visible' || updateInFlight) return;
+	updateInFlight = true;
 	try {
 		const page = router_state.current_active_page;
 		const now = Date.now();
@@ -104,6 +116,7 @@ const runRealtimeUpdate = async () => {
 			await updateModuleStatus();
 			lastStatusUpdate = now;
 		}
+		if (document.visibilityState !== 'visible') return;
 		if (page === 'logs') {
 			await read_log_file();
 			updateLogsUI();
@@ -115,6 +128,8 @@ const runRealtimeUpdate = async () => {
 	} catch (error) {
 		console.error('Error setting update loop:', error);
 	} finally {
+		updateInFlight = false;
+		if (document.visibilityState !== 'visible') { updateTimer = null; return; }
 		const delay = router_state.current_active_page === 'home' ? 10000
 			: router_state.current_active_page === 'settings' || router_state.current_active_page === 'adv' ? 15000
 			: 5000;
@@ -124,6 +139,8 @@ const runRealtimeUpdate = async () => {
 
 const startRealtimeUpdater = () => {
 	if (updateTimer) clearTimeout(updateTimer);
+	updateTimer = null;
+	if (document.visibilityState !== 'visible' || updateInFlight) return;
 	updateTimer = setTimeout(runRealtimeUpdate, 5000);
 };
 
@@ -156,8 +173,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 	initStatsUI();
 	router_state.isInitializing = false;
 	updateHomeUI();
-	// A synchronous host bridge cannot be interrupted by Promise timers. Let
-	// the interactive shell paint before entering it for the first time.
+	// Let the interactive shell paint before starting the first streamed read.
 	await nextPaint();
 	await updateModuleInformation();
 	if (router_state.moduleInformation) {
@@ -170,8 +186,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 	await updateUI();
 	startRealtimeUpdater();
-	// Invoking an async function immediately still enters its synchronous
-	// bridge prefix. Start optional palette work only after core + another paint.
+	// Defer optional palette work until the core observation has painted.
 	deferAfterPaint(() => {
 		void initDynamicColorTheme().catch(() => console.warn('Dynamic theme unavailable; fallback retained.'));
 	});

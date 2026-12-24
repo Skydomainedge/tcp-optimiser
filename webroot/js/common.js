@@ -1,18 +1,21 @@
-import { exec, toast, moduleInfo, shellQuote, isBridgeAvailable, reportProbeFailure } from './kernelsu.js';
+import { WRITE_DISABLED_NOTICE } from './settings-safety.js';
+import { execReadOnly, toast, shellQuote, isBridgeAvailable, reportProbeFailure } from './kernelsu.js';
 import I18N from './i18n.js';
 import router_state from './router.js';
 import { addLog } from './logs.js';
 import { ALL_QDISCS } from './capabilities.js';
+import { createReadCoordinator } from './state.js';
 
 async function readModuleProp() {
 	try {
-		const { stdout: details } = await exec(`cat /data/adb/modules/tcp_optimiser/module.prop`);
+		const { stdout: details } = await execReadOnly(`cat /data/adb/modules/tcp_optimiser/module.prop`);
 		const lines = details.trim().split('\n').filter(line => line);
 		let moduleInfo = lines.reduce((acc, line) => {
 			const [key, ...rest] = line.split('=');
 			acc[key.trim()] = rest.join('=').trim();
 			return acc;
 		}, {});
+		if (!moduleInfo.id || !moduleInfo.version) throw new Error('Invalid module.prop');
 		moduleInfo["moduleDir"] = '/data/adb/modules/tcp_optimiser';
 		return moduleInfo;
 	} catch (error) {
@@ -26,25 +29,13 @@ export async function updateModuleInformation() {
 		router_state.moduleInformation = null;
 		return;
 	}
-	try {
-		const raw = moduleInfo();
-		const info = typeof raw === 'string' ? JSON.parse(raw) : raw;
-		router_state.moduleInformation = info && typeof info === 'object' && !Array.isArray(info)
-			&& Object.keys(info).length > 0 ? info : null;
-	} catch (error) {
-		console.warn('Module metadata bridge unavailable; trying module.prop:', error);
-		router_state.moduleInformation = null;
-	}
-	// Metadata APIs are optional across WebUI hosts. A failed bridge call or
-	// malformed payload must not prevent the shell-based fallback from running.
-	if (!router_state.moduleInformation) {
-		router_state.moduleInformation = await readModuleProp();
-	}
+	// Avoid the optional synchronous metadata bridge during startup.
+	router_state.moduleInformation = await readModuleProp();
 	if (!router_state.moduleInformation) {
 		toast(I18N.t('toast_fetch_module_fail'));
 		return;
 	}
-	// KernelSU's moduleInfo() exposes metadata, not a filesystem path. Keep the
+	// Module metadata does not define a trusted filesystem path. Keep the
 	// path tied to the immutable module id instead of trusting displayed fields.
 	router_state.moduleInformation.moduleDir = '/data/adb/modules/tcp_optimiser';
 	var versionStr = router_state.moduleInformation.version ? 'v' + router_state.moduleInformation.version : '';
@@ -65,7 +56,7 @@ export async function updateModuleInformation() {
 export async function getModuleActiveState() {
 	try {
 		const pidFile = `${router_state.moduleInformation.moduleDir}/daemon.pid`;
-		const { stdout: flag } = await exec(`pid=$(cat ${shellQuote(pidFile)} 2>/dev/null); case "$pid" in ''|*[!0-9]*) exit 0 ;; esac; if [ -r "/proc/$pid/cmdline" ]; then tr '\\000' ' ' < "/proc/$pid/cmdline" | grep -q 'tcp_optimiser' && printf '1\\n'; fi; exit 0`);
+		const { stdout: flag } = await execReadOnly(`pid=$(cat ${shellQuote(pidFile)} 2>/dev/null); case "$pid" in ''|*[!0-9]*) exit 0 ;; esac; if [ -r "/proc/$pid/cmdline" ]; then tr '\\000' ' ' < "/proc/$pid/cmdline" | grep -q 'tcp_optimiser' && printf '1\\n'; fi; exit 0`);
 		return flag.trim() === "1";
 	} catch (error) {
 		throw error;
@@ -74,7 +65,7 @@ export async function getModuleActiveState() {
 
 export async function get_active_iface() {
 	try {
-		const { stdout: active_iface } = await exec(`# active-interface-probe
+		const { stdout: active_iface } = await execReadOnly(`# active-interface-probe
 iface=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '/dev/ {for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
 case "$iface" in ''|lo|tun*|tap*|wg*|dummy*|ifb*)
 	iface=$(ip -4 route show table main 2>/dev/null | awk '$1=="default"{for(i=1;i<=NF;i++)if($i=="dev" && $(i+1)!~/^(lo|tun|tap|wg|dummy|ifb)/){print $(i+1); exit}}')
@@ -99,7 +90,7 @@ printf '%s\\n' "$iface"`);
 
 export async function get_active_algorithm() {
 	try {
-		const { stdout: active_algo } = await exec(`cat /proc/sys/net/ipv4/tcp_congestion_control`);
+		const { stdout: active_algo } = await execReadOnly(`cat /proc/sys/net/ipv4/tcp_congestion_control`);
 		return active_algo.trim();
 	} catch (error) {
 		console.error('Error fetching active algorithm:', error);
@@ -110,7 +101,7 @@ export async function get_active_algorithm() {
 
 export async function getInitcwndInitrwndValue() {
 	// No configured window is a successful empty result; do not mask ip failures.
-	const { stdout } = await exec(`# init-window-read
+	const { stdout } = await execReadOnly(`# init-window-read
 routes=$(ip route show) || exit $?
 printf '%s\\n' "$routes" | awk '{for(i=1;i<NF;i++) if($i=="initcwnd" || $i=="initrwnd") print $(i+1)}'`);
 	return stdout.trim() ? stdout.trim().split(/\s+/).filter(value => /^\d+$/.test(value)) : [];
@@ -118,7 +109,7 @@ printf '%s\\n' "$routes" | awk '{for(i=1;i<NF;i++) if($i=="initcwnd" || $i=="ini
 
 export async function get_wifi_calling_state() {
 	try {
-		const { stdout } = await exec("dumpsys telephony.registry 2>/dev/null | grep -m1 mImsRegistered");
+		const { stdout } = await execReadOnly("dumpsys telephony.registry 2>/dev/null | grep -m1 mImsRegistered");
 		if (stdout.includes('true')) return true;
 		if (stdout.includes('false')) return false;
 		return false;
@@ -131,7 +122,7 @@ export async function fetchIsConfigFile(file_name) {
 	if (!/^[A-Za-z0-9_.-]{1,64}$/.test(file_name)) return false;
 	try {
 		const path = `${router_state.moduleInformation.moduleDir}/${file_name}`;
-		const { stdout: output } = await exec(`[ -f ${shellQuote(path)} ] && echo "exist" || echo ""`);
+		const { stdout: output } = await execReadOnly(`[ -f ${shellQuote(path)} ] && echo "exist" || echo ""`);
 		return output.trim() === "exist";
 	} catch (error) {
 		console.error('Error fetching config file status:', error);
@@ -141,7 +132,7 @@ export async function fetchIsConfigFile(file_name) {
 
 export async function getDefaultQdisc() {
 	try {
-		const { stdout: qdisc } = await exec('cat /proc/sys/net/core/default_qdisc');
+		const { stdout: qdisc } = await execReadOnly('cat /proc/sys/net/core/default_qdisc');
 		return qdisc.trim();
 	} catch (error) {
 		console.error('Error reading default_qdisc:', error);
@@ -169,6 +160,7 @@ export function nextPaint() {
 
 const runtimeSnapshotCache = new Map();
 const runtimeSnapshotCheckedAt = new Map();
+const runtimeReadCoordinators = new Map();
 
 function rustBinaryCommand(marker, subcommand) {
 	const dir = router_state.moduleInformation?.moduleDir || '/data/adb/modules/tcp_optimiser';
@@ -192,33 +184,38 @@ if command -v timeout >/dev/null 2>&1; then timeout 12s sh -c ${quotedBody}; els
 }
 
 export async function getRuntimeSnapshot(force = false, includeStats = false) {
-	const now = Date.now();
 	const cacheKey = includeStats ? 'full' : 'runtime';
-	if (!force && runtimeSnapshotCache.has(cacheKey) && now - (runtimeSnapshotCheckedAt.get(cacheKey) || 0) < 1500) {
-		return runtimeSnapshotCache.get(cacheKey);
+	let coordinator = runtimeReadCoordinators.get(cacheKey);
+	if (!coordinator) {
+		coordinator = createReadCoordinator(`runtime-${cacheKey}`, async () => {
+			const subcommand = includeStats ? 'status' : 'status --runtime-only';
+			const command = rustBinaryCommand('runtime-status-snapshot', subcommand);
+			if (!isBridgeAvailable()) throw Object.assign(new Error('KernelSU bridge unavailable'), { errno: 'ENOSYS' });
+			const { stdout } = await execReadOnly(command, 15000);
+			const snapshot = JSON.parse(stdout.trim());
+			if (!snapshot || typeof snapshot !== 'object' || typeof snapshot.module_active !== 'boolean'
+				|| typeof snapshot.active_iface !== 'string' || typeof snapshot.algorithm !== 'string'
+				|| typeof snapshot.default_qdisc !== 'string' || !snapshot.verification || typeof snapshot.verification !== 'object') {
+				throw new Error('Invalid runtime status payload');
+			}
+			runtimeSnapshotCache.set(cacheKey, snapshot);
+			runtimeSnapshotCheckedAt.set(cacheKey, Date.now());
+			return snapshot;
+		}, { ttlMs: 1500 });
+		runtimeReadCoordinators.set(cacheKey, coordinator);
 	}
-	const subcommand = includeStats ? 'status' : 'status --runtime-only';
-	const { stdout } = await exec(rustBinaryCommand('runtime-status-snapshot', subcommand));
-	const snapshot = JSON.parse(stdout.trim());
-	if (!snapshot || typeof snapshot !== 'object' || typeof snapshot.module_active !== 'boolean'
-		|| typeof snapshot.active_iface !== 'string' || typeof snapshot.algorithm !== 'string'
-		|| typeof snapshot.default_qdisc !== 'string' || !snapshot.verification || typeof snapshot.verification !== 'object') {
-		throw new Error('Invalid runtime status payload');
-	}
-	runtimeSnapshotCache.set(cacheKey, snapshot);
-	runtimeSnapshotCheckedAt.set(cacheKey, now);
-	return snapshot;
+	return coordinator.read(force);
 }
 
+export function invalidateRuntimeSnapshots() {
+    runtimeSnapshotCache.clear();
+    runtimeSnapshotCheckedAt.clear();
+    for (const coordinator of runtimeReadCoordinators.values()) coordinator.invalidate();
+}
 export async function repairRuntimePolicy() {
-	const { stdout } = await exec(rustBinaryCommand('runtime-policy-repair', 'repair'));
-	const record = JSON.parse(stdout.trim());
-	if (!record || typeof record.success !== 'boolean' || !Array.isArray(record.errors)) {
-		throw new Error('Invalid runtime repair payload');
-	}
-	runtimeSnapshotCache.clear();
-	runtimeSnapshotCheckedAt.clear();
-	return record;
+    // No mutation in the conservative release; invalidate the actual read coordinators too.
+    invalidateRuntimeSnapshots();
+    throw new Error(WRITE_DISABLED_NOTICE);
 }
 
 let proxyStatusCache = null;
@@ -234,7 +231,7 @@ export function getProxyStatus(force = false) {
 
 async function readProxyStatus() {
 	try {
-		const { stdout } = await exec(`# proxy-status-probe
+		const { stdout } = await execReadOnly(`# proxy-status-probe
 proc_rows=$(
 	for file in /proc/[0-9]*/cmdline; do
 		pid=\${file#/proc/}; pid=\${pid%/cmdline}
@@ -396,7 +393,7 @@ printf 'mode=%s\\n' "$mode"`);
 export async function getHostsStatus() {
 	try {
 		const cmd = `hs=/etc/hosts; sz=0; blk=0; [ -f "$hs" ] && sz=$(wc -c < "$hs" 2>/dev/null) && blk=$(grep -cE '^[[:space:]]*(0\\.0\\.0\\.0|127\\.0\\.0\\.1)[[:space:]]+' "$hs" 2>/dev/null); [ -z "$blk" ] && blk=0; [ -d /data/adb/modules/hosts ] && echo "systemless" || [ -n "$(ps -A -o comm= 2>/dev/null | grep -iE 'birdhost')" ] && echo "birdhost" || [ -n "$(ps -A -o comm= 2>/dev/null | grep -iE 'adaway')" ] && echo "adaway" || [ -n "$(ps -A -o comm= 2>/dev/null | grep -iE 'blokada|dns66|netguard')" ] && echo "blocker" || [ "$sz" -gt 200 ] && [ "$blk" -gt 5 ] && echo "blocked:$blk" || [ "$sz" -gt 200 ] && echo "modified" || echo "none"`;
-		const { stdout: result } = await exec(cmd);
+		const { stdout: result } = await execReadOnly(cmd);
 		return result.trim();
 	} catch (error) {
 		console.error('Error checking hosts:', error);
@@ -421,7 +418,7 @@ async function readQdiscCapabilities() {
 		// /proc/config.gz is the running kernel's config, unlike a possibly stale
 		// /boot config. Only built-in (=y), loaded modules and active queues prove
 		// availability; =m without a loaded module remains unknown.
-		const { stdout } = await exec(`# qdisc-capability-read-only
+		const { stdout } = await execReadOnly(`# qdisc-capability-read-only
 current=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null)
 queues=$(tc qdisc show 2>/dev/null | awk '$1=="qdisc"{print $2}')
 config=
@@ -455,18 +452,7 @@ done`);
 	return qdiscCapabilityCache;
 }
 
-export async function setDefaultQdisc(qdisc) {
-	const capabilities = await getQdiscCapabilities();
-	if (capabilities.find(item => item.name === qdisc)?.state !== 'supported') return false;
-	try {
-		const dir = router_state.moduleInformation?.moduleDir || '/data/adb/modules/tcp_optimiser';
-		await exec(`printf '%s\n' ${shellQuote(qdisc)} > /proc/sys/net/core/default_qdisc && printf '%s\n' ${shellQuote(qdisc)} > ${shellQuote(`${dir}/qdisc`)} && touch ${shellQuote(`${dir}/force_apply`)}`);
-		return true;
-	} catch (error) {
-		console.error('Error setting default_qdisc:', error);
-		return false;
-	}
-}
+export async function setDefaultQdisc() { throw new Error(WRITE_DISABLED_NOTICE); }
 
 export function formatLocalDateTime(date = new Date()) {
 	const pad = (n) => n.toString().padStart(2, '0');
@@ -484,7 +470,7 @@ export function formatLocalDateTime(date = new Date()) {
 export async function getTCPStatCounters() {
 	const cmd = `awk '/^Tcp:/{n++;if(n==1){for(i=1;i<=NF;i++){if($i=="RetransSegs")r=i;if($i=="InSegs")ri=i;if($i=="OutSegs")ro=i}}else if(n==2){if(r&&ri&&ro)printf "retrans:%s\\nin:%s\\nout:%s\\n",$r,$ri,$ro;exit}}' /proc/net/snmp`;
 	try {
-		const { stdout } = await exec(cmd);
+		const { stdout } = await execReadOnly(cmd);
 		const out = {};
 		stdout.split('\n').forEach(line => {
 			if (line.startsWith('retrans:')) out.retrans = parseInt(line.split(':')[1]) || 0;
@@ -498,7 +484,7 @@ export async function getTCPStatCounters() {
 export async function getIfaceBytes(iface) {
 	if (!/^[A-Za-z0-9_.:-]{1,32}$/.test(iface)) return null;
 	try {
-		const { stdout } = await exec(`awk -v if=${shellQuote(iface)} '$1==if":"{print "rx:"$2"\\ntx:"$10}' /proc/net/dev`);
+		const { stdout } = await execReadOnly(`awk -v if=${shellQuote(iface)} '$1==if":"{print "rx:"$2"\\ntx:"$10}' /proc/net/dev`);
 		const out = {};
 		stdout.split('\n').forEach(line => {
 			if (line.startsWith('rx:')) out.rxBytes = parseInt(line.split(':')[1]) || 0;
@@ -510,7 +496,7 @@ export async function getIfaceBytes(iface) {
 
 export async function getSockStat() {
 	try {
-		const { stdout } = await exec("awk '/^TCP:/{print}' /proc/net/sockstat 2>/dev/null");
+		const { stdout } = await execReadOnly("awk '/^TCP:/{print}' /proc/net/sockstat 2>/dev/null");
 		const parts = stdout.trim().split(/\s+/).slice(1);
 		const values = {};
 		for (let i = 0; i + 1 < parts.length; i += 2) values[parts[i]] = Number.parseInt(parts[i + 1], 10);
@@ -527,7 +513,7 @@ export async function getSockStat() {
 
 export async function getTCPConnsCount() {
 	try {
-		const { stdout } = await exec("[ -r /proc/net/tcp ] || exit 1; awk 'FNR>1 && $4==\"01\"{n++} END{print n+0}' /proc/net/tcp /proc/net/tcp6 2>/dev/null");
+		const { stdout } = await execReadOnly("[ -r /proc/net/tcp ] || exit 1; awk 'FNR>1 && $4==\"01\"{n++} END{print n+0}' /proc/net/tcp /proc/net/tcp6 2>/dev/null");
 		const count = Number.parseInt(stdout.trim(), 10);
 		return Number.isFinite(count) ? count : null;
 	} catch (e) { return null; }
@@ -535,7 +521,7 @@ export async function getTCPConnsCount() {
 
 export async function getDNSServers() {
 	try {
-		const { stdout } = await exec("getprop | grep -E '^\\[net\\.([A-Za-z0-9_.-]+\\.)?dns[0-9]+\\]' | sort");
+		const { stdout } = await execReadOnly("getprop | grep -E '^\\[net\\.([A-Za-z0-9_.-]+\\.)?dns[0-9]+\\]' | sort");
 		const servers = [];
 		stdout.split('\n').forEach(line => {
 			const m = line.match(/^\[net\.(?:(.+)\.)?dns\d+\]:\s*\[([^\]]+)\]$/);
@@ -547,7 +533,7 @@ export async function getDNSServers() {
 			}
 		});
 		if (servers.length === 0) {
-			const { stdout: resolv } = await exec("cat /etc/resolv.conf 2>/dev/null | grep '^nameserver' | awk '{print $2}'");
+			const { stdout: resolv } = await execReadOnly("cat /etc/resolv.conf 2>/dev/null | grep '^nameserver' | awk '{print $2}'");
 			resolv.split('\n').filter(Boolean).forEach(ip => {
 				servers.push({ iface: 'system', ip: ip.trim() });
 			});
@@ -558,7 +544,7 @@ export async function getDNSServers() {
 
 export async function getSSInfo() {
 	try {
-		const { stdout } = await exec("ss -tino 2>/dev/null | grep -v 'LISTEN\\|CLOSE-WAIT\\|TIME-WAIT' | head -20");
+		const { stdout } = await execReadOnly("ss -tino 2>/dev/null | grep -v 'LISTEN\\|CLOSE-WAIT\\|TIME-WAIT' | head -20");
 		const lines = stdout.trim().split('\n').filter(Boolean);
 		const out = [];
 		lines.forEach(line => {
