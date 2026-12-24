@@ -28,15 +28,22 @@ export async function updateModuleInformation() {
 	}
 	try {
 		const raw = moduleInfo();
-		router_state.moduleInformation = typeof raw === 'string' ? JSON.parse(raw) : (raw || null);
-		if (!router_state.moduleInformation || Object.keys(router_state.moduleInformation).length === 0) {
-			router_state.moduleInformation = await readModuleProp();
-		}
+		const info = typeof raw === 'string' ? JSON.parse(raw) : raw;
+		router_state.moduleInformation = info && typeof info === 'object' && !Array.isArray(info)
+			&& Object.keys(info).length > 0 ? info : null;
 	} catch (error) {
-		console.error('Error updating module info:', error);
-		toast(I18N.t('toast_fetch_module_fail'));
+		console.warn('Module metadata bridge unavailable; trying module.prop:', error);
+		router_state.moduleInformation = null;
 	}
-	if (!router_state.moduleInformation) return;
+	// Metadata APIs are optional across WebUI hosts. A failed bridge call or
+	// malformed payload must not prevent the shell-based fallback from running.
+	if (!router_state.moduleInformation) {
+		router_state.moduleInformation = await readModuleProp();
+	}
+	if (!router_state.moduleInformation) {
+		toast(I18N.t('toast_fetch_module_fail'));
+		return;
+	}
 	// KernelSU's moduleInfo() exposes metadata, not a filesystem path. Keep the
 	// path tied to the immutable module id instead of trusting displayed fields.
 	router_state.moduleInformation.moduleDir = '/data/adb/modules/tcp_optimiser';
