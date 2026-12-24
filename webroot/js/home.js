@@ -1,6 +1,6 @@
-import { exec, toast } from './kernelsu.js';
+import { exec, toast, reportProbeFailure } from './kernelsu.js';
 import I18N from './i18n.js';
-import { get_active_iface, get_active_algorithm, getInitcwndInitrwndValue, getModuleActiveState, getDefaultQdisc, getProxyStatus, getHostsStatus, getQdiscCapabilities, getRuntimeSnapshot, repairRuntimePolicy, formatLocalDateTime } from './common.js';
+import { get_active_iface, get_active_algorithm, getInitcwndInitrwndValue, getModuleActiveState, getDefaultQdisc, getProxyStatus, getHostsStatus, getQdiscCapabilities, getRuntimeSnapshot, repairRuntimePolicy, formatLocalDateTime, deferAfterPaint } from './common.js';
 import router_state from './router.js';
 import { ALL_ALGOS, getAlgorithmDescription, getQdiscDescription } from './capabilities.js';
 import { haptic, setAnimatedText } from './motion.js';
@@ -9,57 +9,103 @@ let _lastAlgoSet = '';
 let _lastActiveAlgo = '';
 let _lastEnabled = false;
 
-export async function updateModuleStatus(force = false) {
+let statusUpdateInFlight = null;
+let auxiliaryQueued = false;
+let auxiliaryForce = false;
+
+function scheduleAuxiliaryStatus(force) {
+	auxiliaryForce ||= force;
+	if (auxiliaryQueued) return;
+	auxiliaryQueued = true;
+	deferAfterPaint(async () => {
+		const refresh = auxiliaryForce;
+		auxiliaryForce = false;
+		try {
+			await Promise.all([
+				getProxyStatus(refresh).then(proxy => {
+					if (proxy?.status && (proxy.status !== 'unknown' || !router_state.homePageParams.proxy_info)) {
+						router_state.homePageParams.proxy_status = proxy.status;
+						router_state.homePageParams.proxy_info = proxy;
+					}
+					updateHomeUI();
+				}).catch(error => reportProbeFailure('home-proxy', error)),
+				getQdiscCapabilities(refresh).then(capabilities => {
+					router_state.qdiscCapabilities = capabilities;
+				}).catch(error => reportProbeFailure('home-qdisc', error)),
+			]);
+		} finally {
+			auxiliaryQueued = false;
+		}
+	});
+}
+
+export function updateModuleStatus(force = false) {
+	if (statusUpdateInFlight) return statusUpdateInFlight;
+	statusUpdateInFlight = readCoreStatus(force).finally(() => { statusUpdateInFlight = null; });
+	return statusUpdateInFlight;
+}
+
+async function readCoreStatus(force) {
+	const started = Date.now();
+	const p = router_state.homePageParams;
 	try {
-		// Check via KSU API (already loaded by updateModuleInformation)
 		if (!router_state.moduleInformation) {
-			router_state.homePageParams.module_status = "NotInstalled";
+			p.module_status = 'NotInstalled';
 			return;
 		}
-
-		let snapshot = null;
+		let snapshot;
 		try {
 			snapshot = await getRuntimeSnapshot(force);
 		} catch (error) {
-			console.warn('Unified runtime snapshot unavailable, using compatibility probes:', error);
+			reportProbeFailure('home-snapshot', error, Date.now() - started);
+			// A refresh failure is not evidence that a previously working daemon
+			// stopped. Keep its last verified snapshot rather than replace it with
+			// compatibility helpers' empty/false sentinel values.
+			if (router_state.runtimeSnapshot) throw error;
 		}
-
-		let running, iface, algo, initcwndInitrwnd, defaultQdisc, hosts;
-		const [proxy, qdiscCapabilities] = await Promise.all([
-			getProxyStatus(force), getQdiscCapabilities(force),
-		]);
 		if (snapshot) {
-			running = snapshot.module_active;
-			iface = snapshot.active_iface;
-			algo = snapshot.algorithm;
-			initcwndInitrwnd = snapshot.init_windows || [];
-			defaultQdisc = snapshot.default_qdisc;
-			hosts = snapshot.hosts || 'unknown';
-			router_state.available_algorithms = snapshot.available_algorithms || [];
 			router_state.runtimeSnapshot = snapshot;
 			router_state.verification = snapshot.verification;
+			router_state.available_algorithms = snapshot.available_algorithms || [];
+			p.module_status = snapshot.module_active ? 'Enabled' : 'Disabled';
+			p.active_iface = snapshot.active_iface || 'None';
+			p.active_iface_type = classifyInterface(snapshot.active_iface || '');
+			if (snapshot.algorithm && snapshot.algorithm !== 'unknown') p.active_algorithm = snapshot.algorithm;
+			if (Array.isArray(snapshot.init_windows)) p.active_InitcwndInitrwndValue = snapshot.init_windows;
+			if (snapshot.default_qdisc && snapshot.default_qdisc !== 'unknown') p.default_qdisc = snapshot.default_qdisc;
+			if (snapshot.hosts && snapshot.hosts !== 'unknown') p.hosts_status = snapshot.hosts;
+			p.status_read_failed = false;
 		} else {
-			[running, iface, algo, initcwndInitrwnd, defaultQdisc, hosts] = await Promise.all([
+			const results = await Promise.allSettled([
 				getModuleActiveState(), get_active_iface(), get_active_algorithm(),
 				getInitcwndInitrwndValue(), getDefaultQdisc(), getHostsStatus(),
 			]);
-			router_state.runtimeSnapshot = null;
-			router_state.verification = null;
+			const value = index => results[index].status === 'fulfilled' ? results[index].value : undefined;
+			results.forEach((result, index) => {
+				if (result.status === 'rejected') reportProbeFailure(`home-fallback-${index}`, result.reason, Date.now() - started);
+			});
+			const running = value(0), iface = value(1), algo = value(2), windows = value(3), qdisc = value(4), hosts = value(5);
+			if (typeof running === 'boolean') p.module_status = running ? 'Enabled' : 'Disabled';
+			else if (p.module_status === 'Loading...') p.module_status = 'Unknown';
+			if (iface && !['unknown', 'error'].includes(iface)) {
+				p.active_iface = iface;
+				p.active_iface_type = classifyInterface(iface);
+			}
+			if (algo && !['unknown', 'error'].includes(algo)) p.active_algorithm = algo;
+			if (Array.isArray(windows)) p.active_InitcwndInitrwndValue = windows;
+			if (qdisc && qdisc !== 'unknown') p.default_qdisc = qdisc;
+			if (hosts && hosts !== 'unknown') p.hosts_status = hosts;
+			p.status_read_failed = typeof running !== 'boolean' || results.some(result => result.status === 'rejected');
 		}
-
-		router_state.homePageParams.module_status = running ? "Enabled" : "Disabled";
-		router_state.homePageParams.active_iface = iface || "None";
-		const ifaceName = iface || "";
-		router_state.homePageParams.active_iface_type = classifyInterface(ifaceName);
-		router_state.homePageParams.active_algorithm = algo || "Unknown";
-		router_state.homePageParams.active_InitcwndInitrwndValue = initcwndInitrwnd;
-		router_state.homePageParams.default_qdisc = defaultQdisc;
-		router_state.homePageParams.proxy_status = proxy?.status || 'unknown';
-		router_state.homePageParams.proxy_info = proxy || null;
-		router_state.homePageParams.hosts_status = hosts;
-		router_state.qdiscCapabilities = qdiscCapabilities;
 	} catch (error) {
-		console.error('Error updating status:', error);
+		reportProbeFailure('home-status', error, Date.now() - started);
+		p.status_read_failed = true;
+		if (p.module_status === 'Loading...') p.module_status = 'Unknown';
+	} finally {
+		// Both the snapshot and compatibility path render before independent
+		// probes, and return without waiting for them (including synchronous hosts).
+		updateHomeUI();
+		if (router_state.moduleInformation) scheduleAuxiliaryStatus(force);
 	}
 }
 
@@ -292,13 +338,24 @@ export function updateHomeUI() {
 	const p = router_state.homePageParams;
 	const notInstalled = p.module_status === "NotInstalled";
 	const enabled = p.module_status === "Enabled";
+	const loading = p.module_status === 'Loading...';
+	const unknown = p.module_status === 'Unknown';
 
 	const statusVal = document.getElementById('module-status-value');
 	const heroCard = document.getElementById('hero-status-card');
 	const statusChip = document.getElementById('status-chip');
 	const chipLabel = document.getElementById('status-chip-label');
 
-	if (notInstalled) {
+	heroCard.dataset.state = loading ? 'loading' : unknown ? 'unknown' : notInstalled ? 'not-installed' : enabled ? 'enabled' : 'disabled';
+	heroCard.dataset.stale = String(p.status_read_failed === true);
+	statusChip.dataset.state = heroCard.dataset.state;
+	if (loading || unknown) {
+		const label = I18N.t(loading ? 'status_loading' : 'home_status_unknown');
+		setAnimatedText(statusVal, label);
+		setAnimatedText(chipLabel, label);
+		heroCard.classList.remove('disabled');
+		statusChip.classList.remove('enabled', 'disabled');
+	} else if (notInstalled) {
 		setAnimatedText(statusVal, I18N.t('status_not_installed'));
 		heroCard.classList.add('disabled');
 		setAnimatedText(chipLabel, I18N.t('status_not_installed'));

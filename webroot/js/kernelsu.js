@@ -86,8 +86,8 @@ function mockExec(cmd) {
 		return { errno: 0, stdout: 'bbr bbr2 cubic westwood reno htcp vegas yeah illinois dctcp cdg bic highspeed hybla nv scalable lp', stderr: '' };
 	if (cmd.includes('tcp_congestion_control'))
 		return { errno: 0, stdout: 'bbr', stderr: '' };
-	if (cmd.includes('qdisc-capability-probe'))
-		return { errno: 0, stdout: 'fq:supported\nfq_codel:supported\ncake:unsupported\npfifo_fast:unsupported\ncodel:supported\nfq_pie:unsupported\npfifo:supported\npie:supported\npfifo_head_drop:unsupported\n', stderr: '' };
+	if (cmd.includes('qdisc-capability-read-only'))
+		return { errno: 0, stdout: 'fq:supported\nfq_codel:supported\ncake:unknown\npfifo_fast:unknown\ncodel:supported\nfq_pie:unknown\npfifo:supported\npie:supported\npfifo_head_drop:unknown\n', stderr: '' };
 	if (cmd.includes('dynamic-color-palette-probe'))
 		return { errno: 0, stdout: [
 			'system_accent1_0=#ffffffff', 'system_accent1_100=#ff9ff2e7',
@@ -175,6 +175,8 @@ function mockExec(cmd) {
 		return { errno: 0, stdout: 'exist', stderr: '' };
 	if (cmd.includes('scaling_governor'))
 		return { errno: 0, stdout: 'schedutil', stderr: '' };
+	if (cmd.includes('init-window-read'))
+		return { errno: 0, stdout: '10\n78\n', stderr: '' };
 	if (cmd.includes('ip route show'))
 		return { errno: 0, stdout: '192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.100 initcwnd 10 initrwnd 78\n', stderr: '' };
 	if (cmd.includes('tcp_keepalive_time'))
@@ -217,37 +219,72 @@ export function shellQuote(value) {
 	return `'${text.replace(/'/g, `'"'"'`)}'`;
 }
 
-export function exec(command, options = {}) {
-	const cmdShort = command.length > 80 ? command.substring(0, 80) + '…' : command;
-	if (bridge === mockKsu) {
-		const result = mockExec(command);
-		window._debug?.log('exec', cmdShort, `errno=${result.errno} stdout=${(result.stdout || '').substring(0, 60)}`);
-		return result.errno === 0
-			? Promise.resolve(result)
-			: Promise.reject(new Error(result.stderr || `Command failed with errno ${result.errno}`));
-	}
+// Store bounded diagnostic metadata, never commands, stdout, paths, addresses,
+// process arguments or raw stderr (which can contain credentials on some hosts).
+export const commandDiagnostics = [];
+function stderrSummary(stderr) {
+	const text = String(stderr || '');
+	const category = /permission denied|not permitted|not found|timed? out|invalid argument|not supported/i.exec(text)?.[0];
+	return text ? `${category?.toLowerCase() || 'redacted'} (${Math.min(text.length, 999999)} chars)` : '';
+}
 
+export function reportProbeFailure(operation, error, elapsedMs = 0) {
+	const entry = {
+		operation: /^[a-z0-9-]{1,64}$/.test(operation) ? operation : 'shell-command',
+		elapsed_ms: Number.isFinite(error?.elapsed_ms) ? error.elapsed_ms : Math.max(0, elapsedMs),
+		errno: typeof error?.errno === 'number' || error?.errno === 'ETIMEDOUT' ? error.errno : null,
+		stderr: stderrSummary(error?.stderr || error?.message),
+	};
+	commandDiagnostics.push(entry);
+	if (commandDiagnostics.length > 32) commandDiagnostics.shift();
+	window._debug?.log('exec-error', entry.operation, JSON.stringify(entry));
+	return entry;
+}
+
+export function exec(command, options = {}) {
+	const started = Date.now();
+	const marker = /^# ([a-z0-9-]{1,64})(?:\n|$)/.exec(command)?.[1] || 'shell-command';
 	return new Promise((resolve, reject) => {
 		const name = callbackName();
-		const timer = setTimeout(() => {
-			cleanup();
-			reject(new Error('KernelSU command timed out'));
-		}, 15000);
+		let settled = false;
 		const cleanup = () => {
 			clearTimeout(timer);
 			delete window[name];
 		};
-		window[name] = (errno, stdout, stderr) => {
+		const fail = (errno, stderr) => {
+			const error = new Error(`Command failed (${errno ?? 'bridge'}): ${stderrSummary(stderr)}`);
+			error.errno = errno;
+			error.stderr = stderrSummary(stderr);
+			error.elapsed_ms = Date.now() - started;
+			reportProbeFailure(marker, error);
+			reject(error);
+		};
+		const timer = setTimeout(() => {
+			if (settled) return;
+			settled = true;
 			cleanup();
-			window._debug?.log('exec', cmdShort, `errno=${errno} stdout=${(stdout || '').substring(0, 60)}`);
-			if (errno === 0) resolve({ errno, stdout, stderr });
-			else reject(new Error(stderr || `Command failed with errno ${errno}`));
+			fail('ETIMEDOUT', 'Command timed out');
+		}, 15000);
+		// Keep the host ABI: exec(command, options JSON, callback name), with
+		// callback(errno, stdout, stderr). Some hosts serialize errno as a string.
+		window[name] = (errno, stdout, stderr) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			const code = Number(errno);
+			stdout = String(stdout ?? '');
+			stderr = String(stderr ?? '');
+			window._debug?.log('exec', marker, `errno=${code} elapsed_ms=${Date.now() - started}`);
+			if (Number.isFinite(code) && code === 0) resolve({ errno: code, stdout, stderr });
+			else fail(Number.isFinite(code) ? code : null, stderr);
 		};
 		try {
 			bridge.exec(command, JSON.stringify(options), name);
 		} catch (error) {
+			if (settled) return;
+			settled = true;
 			cleanup();
-			reject(error);
+			fail(null, error?.message);
 		}
 	});
 }
