@@ -180,16 +180,19 @@ jobs:
           tag="v${version}-pre.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
           suffix=""
           if [ "$IS_PRERELEASE" = true ]; then suffix="-pre.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"; fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "prerelease_tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "zip_name=TCP_Optimiser_RS-v${version}${suffix}.zip" >> "$GITHUB_OUTPUT"
-          echo "artifact_name=TCP_Optimiser_RS-v$version-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "prerelease_tag=$tag"
+            echo "zip_name=TCP_Optimiser_RS-v${version}${suffix}.zip"
+            echo "artifact_name=TCP_Optimiser_RS-v$version-${GITHUB_SHA::12}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build reproducible module ZIP
         env:
           MODULE_SIGNING_KEY: ${{ secrets.MODULE_SIGNING_KEY }}
         run: |
-          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
           bash scripts/package-module.sh "dist/${{ steps.metadata.outputs.zip_name }}" binary-input/bin
           bash scripts/validate-package.sh "dist/${{ steps.metadata.outputs.zip_name }}"
           cd dist
@@ -274,6 +277,8 @@ jobs:
             echo '::error::Release already exists; refusing to overwrite'
             exit 1
           fi
+          # Keep Markdown backticks literal in the format string.
+          # shellcheck disable=SC2016
           printf 'Testing build from commit `%s`.\n\nRun: %s/%s/actions/runs/%s\n\nNot a stable release. Module versionCode and stable update feed remain unchanged. Back up your settings before testing.\n' \
             "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > notes.md
           gh release create "$TAG" "dist/$ZIP_NAME" "dist/$ZIP_NAME.sha256" \

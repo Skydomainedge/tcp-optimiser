@@ -46,3 +46,24 @@ Local WebUI regression tests, static metadata checks and diff checks cover the
 source changes. Actual Android compilation, signed package validation, GitHub
 permissions and real WebUI recovery require a successful workflow/device run.
 No prerelease should be described as validated before those stages complete.
+
+## Fork signing identity
+
+This fork uses its own Ed25519 signing identity, not the upstream signing key.
+The repository secret `MODULE_SIGNING_KEY` is configured for the matching public
+key in `keys/module-signing-public.pem`; `src/integrity.rs` embeds the same raw
+32-byte public key. Both verification consumers must remain in sync.
+
+Public-key fingerprint (SHA-256 of DER SubjectPublicKeyInfo):
+
+```
+c23ab81be0b9d0200abbd656a3e06901b364b228bed6e04cc93416afe4460395
+```
+
+This identifies the fork's package signing key, not an upstream endorsement.
+Do not mix a fork-signed manifest with an old upstream-built verifier binary.
+All ABI binaries must be rebuilt with this fork's embedded public key.
+
+Local workflow validation tools: actionlint 1.7.12 (release checksum verified),
+ShellCheck 0.10.0 and PyYAML 6.0.2. These checks do not replace an actual signed
+Android build and install-time verification.
